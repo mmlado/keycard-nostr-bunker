@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `pin.rejected` no longer holds a hash of the refused PIN, which could be brute-forced offline from the state directory. It holds the card's key UID and where the PIN came from; a record in the old format is deleted at start (#17)
+
+### Changed
+
+- After a refused PIN, the bunker tries again once the config or the `pin` file next to it changes. A PIN from `KEYCARD_NOSTR_BUNKER_PIN` is tried again only after `pin.rejected` is deleted, and a typed PIN is always tried (#17)
+
+### Fixed
+
+- A blocked PIN is refused as blocked, with the PUK as the way out, instead of being recorded as a wrong PIN (#17)
+
 ## [0.1.0] - 2026-10-22
 
 ### Added

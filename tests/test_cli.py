@@ -209,3 +209,57 @@ def test_other_commands_need_a_config(no_config, caplog):
 def test_init_needs_a_terminal(no_config, caplog):
     assert main(['init']) == 1
     assert 'needs a terminal' in caplog.text
+
+
+@pytest.fixture
+def pin_env(monkeypatch):
+    for name in (cli.PIN_ENV, 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def rewrite(path, text):
+    """A new file in its place, as editors and write_private leave it."""
+    new = path.with_name(path.name + '.new')
+    new.write_text(text)
+    new.replace(path)
+
+
+def test_a_pin_in_the_config_is_marked_by_the_config_file(tmp_path, pin_env):
+    path = tmp_path / 'config.toml'
+    path.write_text('[keycard]\npin = "123456"\n')
+    path.chmod(0o600)
+    cfg = cli.load_config(path)
+    pin, first = cli.resolve_pin(cfg, path)
+    assert pin == '123456' and first == cli.resolve_pin(cfg, path)[1]
+    assert '123456' not in first
+    rewrite(path, '[keycard]\npin = "654321"\n')
+    assert cli.resolve_pin(cfg, path)[1] != first
+
+
+def test_a_systemd_credential_is_marked_by_the_file_it_copies(tmp_path, pin_env):
+    path = tmp_path / 'config.toml'
+    path.write_text('')
+    credentials = tmp_path / 'credentials'
+    credentials.mkdir()
+    (credentials / 'pin').write_text('123456\n')
+    (tmp_path / 'pin').write_text('123456\n')
+    pin_env.setenv('CREDENTIALS_DIRECTORY', str(credentials))
+    cfg = cli.load_config(path)
+    pin, first = cli.resolve_pin(cfg, path)
+    assert pin == '123456' and str(tmp_path / 'pin') in first
+    rewrite(tmp_path / 'pin', '654321\n')
+    assert cli.resolve_pin(cfg, path)[1] != first
+
+
+def test_an_environment_pin_has_no_mark_and_a_typed_one_a_new_one_each_run(tmp_path, pin_env):
+    path = tmp_path / 'config.toml'
+    path.write_text('')
+    cfg = cli.load_config(path)
+    pin_env.setenv(cli.PIN_ENV, '123456')
+    assert cli.resolve_pin(cfg, path) == ('123456', None)
+    pin_env.delenv(cli.PIN_ENV)
+    pin_env.setattr(sys.stdin, 'isatty', lambda: True, raising=False)
+    pin_env.setattr(cli.getpass, 'getpass', lambda prompt: '123456')
+    marks = {cli.resolve_pin(cfg, path)[1] for _ in range(3)}
+    assert len(marks) == 3 and all(m.startswith('prompt ') for m in marks)

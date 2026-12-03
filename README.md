@@ -142,7 +142,7 @@ Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 d
 | `admission.lock` | lets the bunker and the `clients` commands take turns changing `clients`, `pending` and `secret` |
 | `seen` | ids of recent requests from known clients, so a restart does not serve them twice |
 | `user.pubkey` | your public key and the card's key UID |
-| `pin.rejected` | present after a wrong PIN; removed by a successful one |
+| `pin.rejected` | after a wrong PIN, the card's key UID and where the PIN came from, nothing derived from the PIN; removed by a successful one |
 
 ## Running
 
@@ -208,7 +208,7 @@ What an admitted client can do is also bounded by `signing`: with `policy = "all
 
 The bunker starts whether or not the card is inserted and watches the readers. While the card is out, `connect`, `ping` and `get_public_key` work, the last one from the public key remembered in `user.pubkey`, and signing and ECDH requests get the error `Keycard not present`. Insert the card and the session opens; remove it and the session closes, together with any cached ECDH secrets. If pcscd stops or restarts, the session closes the same way and the card is opened again once pcscd is back. A card whose key UID is not the remembered one is refused before any PIN is sent, so the identity cannot change under a running bunker. Delete `user.pubkey` after changing `key_path` or loading a new key.
 
-If another program uses the card while the bunker runs, the session is reopened on the next request. The PIN is sent at most once per card and per PIN: a wrong PIN is remembered in `pin.rejected` across restarts, and when the card reports a single attempt left the bunker does not spend it. A refused card shows up in the log with the reason, and clients get `Keycard refused: ...`.
+If another program uses the card while the bunker runs, the session is reopened on the next request. A wrong PIN is tried once: `pin.rejected` remembers the refusal across restarts, and the bunker tries again only once the PIN's source changes, that is the config or the `pin` file next to it is edited, or after you delete `pin.rejected`. A PIN from `KEYCARD_NOSTR_BUNKER_PIN` is tried again only after the delete, and a PIN typed at the prompt is always tried. When the card reports a single attempt left, the bunker does not spend it, and a blocked PIN needs the PUK. A refused card shows up in the log with the reason, and clients get `Keycard refused: ...`.
 
 The PIN comes from the first of: `keycard.pin` in the config, the `KEYCARD_NOSTR_BUNKER_PIN` environment variable, a systemd credential named `pin`, a prompt when running in a terminal.
 
