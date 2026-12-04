@@ -24,6 +24,8 @@ from . import schnorr
 from .pcsc import PcscLost, PcscPresence, Presence, hint
 from .state import StateDir, write_private
 from .config import KeycardConfig
+from .errors import CardError
+from .pin import CardPin
 from .signer import SignerUnavailable
 
 log = logging.getLogger(__name__)
@@ -34,14 +36,6 @@ MIN_APPLET_VERSION = (4, 0)
 WAIT_MS = 1000
 RETRY_MIN = 1.0
 RETRY_MAX = 30.0
-
-
-class CardError(Exception):
-    """The message goes to clients; fix is the local remedy, for the log only."""
-
-    def __init__(self, message: str, fix: str = ''):
-        super().__init__(message)
-        self.fix = fix
 
 
 def _logged(e: Exception) -> str:
@@ -74,17 +68,13 @@ class _Session:
 
 
 class KeycardSigner:
-    def __init__(self, cfg: KeycardConfig, pin: str, state: StateDir,
+    def __init__(self, cfg: KeycardConfig, pin: CardPin, state: StateDir,
                  card_factory: Callable[[list[bytes]], KeyCard] = _new_card,
                  readers_fn: Callable[[], list[str]] = list_readers,
-                 presence_factory: Callable[[], Presence] | None = PcscPresence,
-                 pin_source: str | None = None):
-        """pin_source changes whenever the PIN may have; None when nothing can tell."""
+                 presence_factory: Callable[[], Presence] | None = PcscPresence):
         self._cfg = cfg
         self._pin = pin
-        self._pin_source = pin_source
         self._pubkey_file = state.user_pubkey
-        self._rejection_file = state.pin_rejected
         self._card_factory = card_factory
         self._readers_fn = readers_fn
         self._presence_factory = presence_factory
@@ -92,7 +82,6 @@ class KeycardSigner:
         self._stopping = threading.Event()
         self._lock = threading.RLock()
         self._session: _Session | None = None
-        self._pin_rejected: set[bytes] = set()
         self._failed: set[str] = set()
         self.refused: str | None = None
         self._pubkey: bytes | None = None
@@ -245,28 +234,16 @@ class KeycardSigner:
         if self._key_uid is not None and key_uid != self._key_uid:
             raise CardError('not the known user card (key UID differs); insert the right card',
                             f'after loading a new key, delete {self._pubkey_file}')
-        if key_uid in self._pin_rejected or self._rejected_earlier(key_uid):
-            self._pin_rejected.add(key_uid)
-            raise CardError('PIN was rejected for this card earlier; fix the PIN and restart',
-                            f'or delete {self._rejection_file} to try the same PIN again')
-        retries = info.pin_retries
-        if retries == 0:
-            raise CardError('PIN is blocked; unblock it with the PUK')
-        if retries is not None and retries <= 1:
-            self._pin_rejected.add(key_uid)
-            raise CardError(f'only {retries} PIN attempt left; not spending it. '
-                            'Check the PIN with keycard-cli, or unblock it with the PUK')
-        card.open_secure_channel()
-        try:
-            verified = card.verify_pin(self._pin)
-        except RuntimeError as e:
-            # keycard raises it for a blocked PIN, which says nothing about this PIN.
-            raise CardError(f'PIN not verified: {e}') from e
-        if not verified:
-            self._pin_rejected.add(key_uid)
-            self._remember_rejection(key_uid)
-            raise CardError('wrong PIN; not retrying, to keep the card from blocking')
-        self._forget_rejection()
+
+        def verify(pin: str) -> bool:
+            card.open_secure_channel()
+            try:
+                return card.verify_pin(pin)
+            except RuntimeError as e:
+                # keycard raises it for a blocked PIN, which says nothing about this PIN.
+                raise CardError(f'PIN not verified: {e}') from e
+
+        self._pin.unlock(key_uid, info.pin_retries, verify)
         log.info('Keycard: PIN verified')
         pubkey = self._export_pubkey(card)
         if self._pubkey is not None and pubkey != self._pubkey:
@@ -343,30 +320,3 @@ class KeycardSigner:
     def _save_identity(self) -> None:
         assert self._pubkey is not None and self._key_uid is not None
         write_private(self._pubkey_file, f'{self._pubkey.hex()}\n{self._key_uid.hex()}\n')
-
-    def _rejected_earlier(self, key_uid: bytes) -> bool:
-        """Whether an earlier run had this card refuse its PIN, which cannot have changed since."""
-        try:
-            fields = self._rejection_file.read_text().strip().split(maxsplit=1)
-        except FileNotFoundError:
-            return False
-        if len(fields) != 2:
-            # The old record held a hash of the refused PIN; drop it rather than keep it.
-            log.warning('Keycard: dropped an old %s; the PIN will be tried once',
-                        self._rejection_file)
-            self._forget_rejection()
-            return False
-        uid, source = fields
-        if uid != key_uid.hex():
-            return False
-        return self._pin_source is None or source == self._pin_source
-
-    def _remember_rejection(self, key_uid: bytes) -> None:
-        """Nothing derived from the PIN goes in: a refused PIN is often a near miss."""
-        write_private(self._rejection_file, f'{key_uid.hex()} {self._pin_source or "-"}\n')
-
-    def _forget_rejection(self) -> None:
-        try:
-            self._rejection_file.unlink()
-        except FileNotFoundError:
-            pass

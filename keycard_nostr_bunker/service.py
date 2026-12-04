@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from .pin import CREDENTIAL, stored_pin_file
+
 UNIT_NAME = 'keycard-nostr-bunker.service'
-PIN_FILE = 'pin'
 
 Runner = Callable[..., Any]
 
@@ -36,10 +37,6 @@ def executable() -> Path:
     raise FileNotFoundError('keycard-nostr-bunker command not found on PATH')
 
 
-def pin_file(config: Path) -> Path:
-    return config.with_name(PIN_FILE)
-
-
 def _quote(path: Path) -> str:
     """A systemd command-line argument: quoted, with specifiers escaped."""
     text = str(path).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
@@ -49,7 +46,7 @@ def _quote(path: Path) -> str:
 def unit_text(exe: Path, config: Path, credential: Path | None) -> str:
     load = ''
     if credential:
-        load = f'LoadCredential={PIN_FILE}:{str(credential).replace("%", "%%")}\n'
+        load = f'LoadCredential={CREDENTIAL}:{str(credential).replace("%", "%%")}\n'
     return (
         '[Unit]\n'
         'Description=keycard-nostr-bunker NIP-46 remote signer\n'
@@ -72,7 +69,7 @@ def install(config: Path, run: Runner = subprocess.run) -> Path:
     config = config.resolve()
     if not config.exists():
         raise FileNotFoundError(f'{config} does not exist')
-    credential = pin_file(config)
+    credential = stored_pin_file(config)
     path = unit_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(unit_text(executable(), config,

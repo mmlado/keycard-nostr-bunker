@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from .config import USUAL_KINDS, Config, KeycardConfig, SigningConfig, load_config
 from .config import normalize_relay_url
-from .service import pin_file
+from .pin import store_pin, stored_pin_file
 from .state import write_private
 
 TEMPLATE = 'config.example.toml'
@@ -77,7 +77,7 @@ def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
                                                          bool(existing)))
     connection['approve_clients'] = _yes(
         ask, 'Ask before admitting a new client?', current.connection.approve_clients)
-    pin = _pin(ask, secret, say, pin_file(path))
+    pin = _pin(ask, secret, say, stored_pin_file(path))
 
     text = render(values)
     candidate = path.with_name(path.name + '.new')
@@ -94,8 +94,8 @@ def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
     os.replace(candidate, path)
     say(f'Wrote {path}')
     if pin:
-        write_private(pin_file(path), pin + '\n')
-        say(f'Wrote the PIN to {pin_file(path)}, for `keycard-nostr-bunker service install`')
+        stored = store_pin(path, pin)
+        say(f'Wrote the PIN to {stored}, for `keycard-nostr-bunker service install`')
 
 
 def _relays(ask: Ask, say: Say, default: list[str]) -> list[str]:
