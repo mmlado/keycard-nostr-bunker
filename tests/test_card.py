@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from keycard.constants import DerivationOption, SigningAlgorithm
-from keycard.exceptions import APDUError
+from keycard.exceptions import APDUError, UntrustedCardError
 from smartcard.Exceptions import CardConnectionException, NoCardException
 
 from keycard_nostr_bunker import card as card_module
@@ -16,6 +16,7 @@ from keycard_nostr_bunker.card import CardError, CardNotPresent, KeycardSigner, 
 from keycard_nostr_bunker.config import KeycardConfig
 from keycard_nostr_bunker.pcsc import PcscLost
 from keycard_nostr_bunker.pin import CardPin
+from keycard_nostr_bunker.signer import SignerUnavailable
 from keycard_nostr_bunker.state import StateDir
 
 SECKEY = (7).to_bytes(32, 'big')
@@ -40,7 +41,7 @@ class FakeTransport:
 
 class FakeCard:
     def __init__(self, version, cas, pin='123456', key_loaded=True, seckey=SECKEY, empty=False,
-                 key_uid=KEY_UID, pin_retries=3, blocked=False):
+                 key_uid=KEY_UID, pin_retries=3, blocked=False, raises=None, fail_next=None):
         self.cas = cas
         self.empty = empty
         self.transport = FakeTransport(self)
@@ -53,14 +54,21 @@ class FakeCard:
         self.blocked = blocked
         self.channel_open = False
         self.pin_verified = False
-        self.fail_next = None
+        self.raises = raises or {}
+        self.fail_next = fail_next
         self.calls = []
 
+    def _maybe_raise(self, method):
+        if method in self.raises:
+            raise self.raises[method]
+
     def select(self):
+        self._maybe_raise('select')
         return SimpleNamespace(is_initialized=True, pin_retries=self.pin_retries,
                                key_uid=self.key_uid if self.key_loaded else b'')
 
     def open_secure_channel(self):
+        self._maybe_raise('open_secure_channel')
         self.channel_open = True
 
     def verify_pin(self, pin):
@@ -71,6 +79,7 @@ class FakeCard:
         return self.pin_verified
 
     def export_key(self, derivation_option, public_only, keypath=None, **_):
+        self._maybe_raise('export_key')
         assert self.channel_open and self.pin_verified
         assert derivation_option == DerivationOption.DERIVE and keypath == PATH
         self.calls.append(('export_key', public_only))
@@ -324,9 +333,10 @@ def test_reopen_fails_when_the_card_is_gone(rig):
     signer = rig.make()
     rig.cards[0].fail_next = CardConnectionException('removed')
     rig.state['card_kwargs'] = {'empty': True}
-    with pytest.raises(CardNotPresent):
+    with pytest.raises(CardNotPresent) as raised:
         signer.sign(bytes(32))
-    assert not signer.present
+    assert str(raised.value) == 'Keycard not present'
+    assert not signer.present and signer.refused is None
 
 
 def test_second_card_ignored_while_one_is_attached(rig):
@@ -416,6 +426,145 @@ def test_old_applet_refused(rig):
     signer = rig.make((3, 1))
     assert not signer.present and 'Schnorr' in signer.refused
     assert verify_calls(rig.cards[0]) == []
+
+
+UNEXPECTED = "unexpected error; see the bunker's log"
+REFUSED_UNEXPECTED = f'Keycard refused: {UNEXPECTED}'
+
+UNEXPECTED_ERRORS = pytest.mark.parametrize('method,error', [
+    ('select', ValueError('bad state in /var/lib/bunker')),
+    ('select', APDUError(0x6F00)),
+    ('export_key', APDUError(0x6F00)),
+    ('open_secure_channel', APDUError(0x6F00)),
+], ids=['select-ValueError', 'select-APDUError', 'export_key-APDUError',
+        'open_secure_channel-APDUError'])
+
+
+def refusal_of_a_request(signer):
+    with pytest.raises(CardNotPresent) as raised:
+        signer.sign(bytes(32))
+    return str(raised.value)
+
+
+def logged_with_traceback(caplog, text):
+    return any(r.levelno == logging.ERROR and r.exc_info and text in r.getMessage()
+               for r in caplog.records)
+
+
+def test_an_unreadable_pin_record_at_start_gives_clients_the_fixed_text(rig, caplog):
+    record = rig.path / 'pin.rejected'
+    record.mkdir()
+    signer = rig.make()
+    assert not signer.present and signer.refused == UNEXPECTED
+    assert verify_calls(rig.cards[0]) == [] and not rig.cards[0].channel_open
+    assert refusal_of_a_request(signer) == REFUSED_UNEXPECTED
+    assert str(rig.path) not in signer.refused
+    assert logged_with_traceback(caplog, str(record))
+
+
+def test_an_unreadable_pin_record_on_a_reopen_refuses_the_reader(rig, caplog):
+    signer = rig.make()
+    record = rig.path / 'pin.rejected'
+    record.mkdir()
+    rig.cards[0].fail_next = CardConnectionException('card was reset')
+    assert refusal_of_a_request(signer) == REFUSED_UNEXPECTED
+    assert not signer.present and signer.refused == UNEXPECTED
+    assert len(rig.cards) == 2 and verify_calls(rig.cards[1]) == []
+    assert logged_with_traceback(caplog, str(record))
+    signer.attach(READER)
+    assert len(rig.cards) == 2
+    signer.detach(READER)
+    record.rmdir()
+    signer.attach(READER)
+    assert signer.present and len(rig.cards) == 3
+
+
+@UNEXPECTED_ERRORS
+def test_an_unexpected_error_at_start_gives_clients_the_fixed_text(rig, caplog, method, error):
+    rig.state['card_kwargs'] = {'raises': {method: error}}
+    signer = rig.make()
+    assert not signer.present and signer.refused == UNEXPECTED
+    assert refusal_of_a_request(signer) == REFUSED_UNEXPECTED
+    assert logged_with_traceback(caplog, f'{READER}: {error}')
+
+
+@UNEXPECTED_ERRORS
+def test_an_unexpected_error_on_a_reopen_gives_clients_the_fixed_text(rig, caplog, method, error):
+    signer = rig.make()
+    rig.state['card_kwargs'] = {'raises': {method: error}}
+    rig.cards[0].fail_next = APDUError(0x6982)
+    assert refusal_of_a_request(signer) == REFUSED_UNEXPECTED
+    assert not signer.present and signer.refused == UNEXPECTED
+    assert logged_with_traceback(caplog, f'{READER}: {error}')
+    signer.attach(READER)
+    assert len(rig.cards) == 2
+
+
+@pytest.mark.parametrize('error', [
+    CardConnectionException('reset again'), APDUError(0x6F00), ValueError('bad digest')],
+    ids=['CardConnectionException', 'APDUError', 'ValueError'])
+def test_an_operation_failing_after_a_reopen_gives_clients_the_fixed_text(rig, caplog, error):
+    signer = rig.make()
+    rig.state['card_kwargs'] = {'fail_next': error}
+    rig.cards[0].fail_next = CardConnectionException('card was reset')
+    assert refusal_of_a_request(signer) == REFUSED_UNEXPECTED
+    assert signer.present and signer.refused is None
+    assert logged_with_traceback(caplog, f'{READER}: {error}')
+    digest = bytes(range(32))
+    assert schnorr.verify(signer.pubkey, digest, signer.sign(digest))
+    assert len(rig.cards) == 2
+
+
+def test_an_operation_failing_with_an_unexpected_error_keeps_the_session(rig, caplog):
+    signer = rig.make()
+    rig.cards[0].fail_next = ValueError(f'bad input from {rig.path}')
+    peer = schnorr.pubkey((11).to_bytes(32, 'big'))
+    with pytest.raises(CardNotPresent) as raised:
+        signer.ecdh(peer)
+    assert str(raised.value) == REFUSED_UNEXPECTED
+    assert signer.present and signer.refused is None
+    assert logged_with_traceback(caplog, str(rig.path))
+    assert signer.ecdh(peer) == schnorr.ecdh_x((11).to_bytes(32, 'big'), signer.pubkey)
+    assert len(rig.cards) == 1
+    rig.cards[0].fail_next = CardConnectionException('removed')
+    rig.state['card_kwargs'] = {'empty': True}
+    assert refusal_of_a_request(signer) == 'Keycard not present'
+    rig.state['card_kwargs'] = {}
+    signer.attach(READER)
+    assert signer.present
+
+
+def test_an_unavailable_signer_from_an_operation_passes_through(rig):
+    signer = rig.make()
+    busy = SignerUnavailable('signer busy')
+    rig.cards[0].fail_next = busy
+    with pytest.raises(SignerUnavailable) as raised:
+        signer.sign(bytes(32))
+    assert raised.value is busy and signer.present
+    rig.state['card_kwargs'] = {'fail_next': busy}
+    rig.cards[0].fail_next = CardConnectionException('card was reset')
+    with pytest.raises(SignerUnavailable) as raised:
+        signer.sign(bytes(32))
+    assert raised.value is busy and signer.present and len(rig.cards) == 2
+
+
+@pytest.mark.parametrize('reopen', [False, True], ids=['start', 'reopen'])
+def test_an_untrusted_card_is_refused_with_its_own_message(rig, caplog, reopen):
+    refused = 'card is not from a trusted Keycard CA'
+    untrusted = UntrustedCardError('Identity Certificate is not signed by a trusted Keycard CA')
+    signer = rig.make() if reopen else None
+    rig.state['card_kwargs'] = {'raises': {'open_secure_channel': untrusted}}
+    if signer is None:
+        signer = rig.make()
+    else:
+        rig.cards[0].fail_next = APDUError(0x6982)
+        assert refusal_of_a_request(signer) == f'Keycard refused: {refused}'
+    assert not signer.present and signer.refused == refused
+    assert refusal_of_a_request(signer) == f'Keycard refused: {refused}'
+    assert verify_calls(rig.cards[-1]) == []
+    assert (f'Keycard: {READER}: {refused}; a development card needs keycard.trust_test_ca '
+            'or its CA in keycard.ca_public_keys') in caplog.messages
+    assert not (rig.path / 'pin.rejected').exists()
 
 
 def test_trusted_cas(rig):

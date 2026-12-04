@@ -15,7 +15,7 @@ from typing import Callable, TypeVar
 
 from keycard import KeyCard, constants
 from keycard.constants import DerivationOption, SigningAlgorithm
-from keycard.exceptions import KeyCardError
+from keycard.exceptions import KeyCardError, UntrustedCardError
 from smartcard.Exceptions import SmartcardException
 from smartcard.pcsc.PCSCExceptions import BaseSCardException
 from smartcard.System import readers as pcsc_readers
@@ -36,11 +36,21 @@ MIN_APPLET_VERSION = (4, 0)
 WAIT_MS = 1000
 RETRY_MIN = 1.0
 RETRY_MAX = 30.0
+UNEXPECTED = "unexpected error; see the bunker's log"
 
 
 def _logged(e: Exception) -> str:
     fix = getattr(e, 'fix', '')
     return f'{e}; {fix}' if fix else str(e)
+
+
+def _refusal(reader: str, e: Exception) -> str:
+    """Log the error; clients see a CardError's message, never the text of another error."""
+    if isinstance(e, CardError):
+        log.error('Keycard: %s: %s', reader, _logged(e))
+        return str(e)
+    log.error('Keycard: %s: %s', reader, e, exc_info=e)
+    return UNEXPECTED
 
 
 class CardNotPresent(CardError, SignerUnavailable):
@@ -142,8 +152,7 @@ class KeycardSigner:
                 log.debug('Keycard: no card in %s: %s', reader, e)
             except Exception as e:
                 self._failed.add(reader)
-                self.refused = str(e)
-                log.error('Keycard: %s: %s', reader, _logged(e))
+                self.refused = _refusal(reader, e)
 
     def detach(self, reader: str) -> None:
         with self._lock:
@@ -236,7 +245,12 @@ class KeycardSigner:
                             f'after loading a new key, delete {self._pubkey_file}')
 
         def verify(pin: str) -> bool:
-            card.open_secure_channel()
+            try:
+                card.open_secure_channel()
+            except UntrustedCardError as e:
+                raise CardError('card is not from a trusted Keycard CA',
+                                'a development card needs keycard.trust_test_ca '
+                                'or its CA in keycard.ca_public_keys') from e
             try:
                 return card.verify_pin(pin)
             except RuntimeError as e:
@@ -280,6 +294,10 @@ class KeycardSigner:
             return op(session.card)
         except (SmartcardException, KeyCardError) as e:
             log.warning('Keycard: %s; reopening the session', e)
+        except SignerUnavailable:
+            raise
+        except Exception as e:
+            raise CardNotPresent(f'Keycard refused: {_refusal(session.reader, e)}') from e
         reader = session.reader
         self._drop()
         try:
@@ -287,12 +305,17 @@ class KeycardSigner:
         except SmartcardException as e:
             log.warning('Keycard: reopening %s failed: %s', reader, e)
             raise CardNotPresent('Keycard not present') from e
-        except CardError as e:
+        except Exception as e:
             self._failed.add(reader)
-            self.refused = str(e)
-            log.error('Keycard: %s: %s', reader, _logged(e))
-            raise CardNotPresent(f'Keycard refused: {e}') from e
-        return op(self._require().card)
+            self.refused = _refusal(reader, e)
+            raise CardNotPresent(f'Keycard refused: {self.refused}') from e
+        session = self._require()
+        try:
+            return op(session.card)
+        except SignerUnavailable:
+            raise
+        except Exception as e:
+            raise CardNotPresent(f'Keycard refused: {_refusal(session.reader, e)}') from e
 
     def _trusted_cas(self) -> list[bytes]:
         cas = [constants.OFFICIAL_CA_PUBLIC_KEY]
