@@ -184,6 +184,30 @@ def test_retry_while_pending_is_not_asked_for_a_rotated_secret(tmp_path):
     assert rotations == [1]
 
 
+@pytest.mark.parametrize('before,after', [
+    ({'rotate': True}, {'rotate': True}),
+    ({'secret': 'old'}, {'secret': 'new'}),
+])
+def test_without_an_approver_a_parked_client_needs_the_current_secret(tmp_path, before, after):
+    parked = Admission(StateDir(tmp_path), approver=defer, **before)
+    old = parked.secret
+    refused('pending approval', parked.connect, A, old, '', RELAY)
+    bunker = Admission(StateDir(tmp_path), **after)
+    refused('invalid secret', bunker.connect, A, old, '', RELAY)
+    refused('invalid secret', bunker.connect, A, '', '', RELAY)
+    assert not bunker.admitted(A) and bunker.pending() != []
+    assert bunker.connect(A, bunker.secret, '', RELAY) == 'ack'
+    assert bunker.admitted(A) and bunker.pending() == []
+
+
+def test_without_an_approver_a_parked_client_can_still_be_approved(tmp_path):
+    refused('pending approval', Admission(StateDir(tmp_path), approver=defer).connect,
+            A, Admission(StateDir(tmp_path)).secret, '', RELAY)
+    bunker = Admission(StateDir(tmp_path))
+    bunker.approve(A)
+    assert bunker.connect(A, 'wrong', '', RELAY) == 'ack'
+
+
 def test_approve_refuses_anything_not_waiting(tmp_path):
     adm = Admission(StateDir(tmp_path))
     refused('is not waiting for approval', adm.approve, A)
