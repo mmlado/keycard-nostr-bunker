@@ -1,5 +1,6 @@
 """KeycardSigner against a fake card."""
 
+import hashlib
 import logging
 import queue
 import threading
@@ -138,7 +139,7 @@ def rig(tmp_path, monkeypatch):
         presences.append(FakePresence())
         return presences[-1]
 
-    def make(version=(4, 0), pin='123456', start=True, **cfg_kwargs):
+    def make(version=(4, 0), pin='123456', start=True, pin_source='config 1', **cfg_kwargs):
         cfg = KeycardConfig(pin=pin, **cfg_kwargs)
 
         def factory(cas):
@@ -146,7 +147,7 @@ def rig(tmp_path, monkeypatch):
             return cards[-1]
 
         signer = KeycardSigner(cfg, cfg.pin, StateDir(tmp_path), factory,
-                               lambda: list(state['readers']), presence)
+                               lambda: list(state['readers']), presence, pin_source=pin_source)
         signers.append(signer)
         if start:
             signer.start()
@@ -342,12 +343,33 @@ def test_wrong_pin_tried_once_and_remembered(rig):
     assert not signer.present and 'wrong PIN' in signer.refused
     signer.attach(READER)
     assert len(rig.cards) == 1 and verify_calls(rig.cards[0]) == [('verify_pin', '000000')]
-    assert (rig.path / 'pin.rejected').exists()
+    assert (rig.path / 'pin.rejected').read_text() == f'{KEY_UID.hex()} config 1\n'
     again = rig.make(pin='000000')
     assert not again.present and 'rejected for this card earlier' in again.refused
     assert verify_calls(rig.cards[1]) == []
-    fixed = rig.make(pin='123456')
+    fixed = rig.make(pin='123456', pin_source='config 2')
     assert fixed.present and not (rig.path / 'pin.rejected').exists()
+
+
+def test_without_a_pin_source_the_record_stays_until_deleted(rig, caplog):
+    rig.make(pin='000000', pin_source=None)
+    assert (rig.path / 'pin.rejected').read_text() == f'{KEY_UID.hex()} -\n'
+    again = rig.make(pin_source=None)
+    assert 'rejected for this card earlier' in again.refused and verify_calls(rig.cards[1]) == []
+    assert f'delete {rig.path / "pin.rejected"}' in caplog.text
+    (rig.path / 'pin.rejected').unlink()
+    assert rig.make(pin_source=None).present
+
+
+def test_an_old_hashed_record_is_dropped(rig, caplog):
+    (rig.path / 'pin.rejected').write_text(hashlib.sha256(KEY_UID + b'123456').hexdigest() + '\n')
+    assert rig.make().present
+    assert not (rig.path / 'pin.rejected').exists() and 'dropped an old' in caplog.text
+
+
+def test_a_record_for_another_card_does_not_refuse_this_one(rig):
+    (rig.path / 'pin.rejected').write_text(f'{"02" * 32} config 1\n')
+    assert rig.make().present
 
 
 def test_last_pin_attempt_is_not_spent(rig):
@@ -357,10 +379,18 @@ def test_last_pin_attempt_is_not_spent(rig):
     assert verify_calls(rig.cards[0]) == []
 
 
-def test_blocked_pin_counts_as_rejected(rig):
+def test_blocked_pin_is_refused_without_a_record(rig):
     rig.state['card_kwargs'] = {'blocked': True}
     signer = rig.make()
-    assert not signer.present and 'wrong PIN' in signer.refused
+    assert not signer.present and 'PIN is blocked' in signer.refused
+    assert not (rig.path / 'pin.rejected').exists()
+
+
+def test_no_attempts_left_is_refused_as_blocked(rig):
+    rig.state['card_kwargs'] = {'pin_retries': 0}
+    signer = rig.make()
+    assert 'PIN is blocked; unblock it with the PUK' in signer.refused
+    assert verify_calls(rig.cards[0]) == []
 
 
 def test_refused_reader_waits_for_a_different_card(rig):

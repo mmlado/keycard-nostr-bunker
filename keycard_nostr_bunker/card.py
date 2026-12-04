@@ -9,7 +9,6 @@ signing and ECDH raise CardNotPresent. When pcscd goes away the session is
 dropped too, and the card is opened again once pcscd is back.
 """
 
-import hashlib
 import logging
 import threading
 from typing import Callable, TypeVar
@@ -78,9 +77,12 @@ class KeycardSigner:
     def __init__(self, cfg: KeycardConfig, pin: str, state: StateDir,
                  card_factory: Callable[[list[bytes]], KeyCard] = _new_card,
                  readers_fn: Callable[[], list[str]] = list_readers,
-                 presence_factory: Callable[[], Presence] | None = PcscPresence):
+                 presence_factory: Callable[[], Presence] | None = PcscPresence,
+                 pin_source: str | None = None):
+        """pin_source changes whenever the PIN may have; None when nothing can tell."""
         self._cfg = cfg
         self._pin = pin
+        self._pin_source = pin_source
         self._pubkey_file = state.user_pubkey
         self._rejection_file = state.pin_rejected
         self._card_factory = card_factory
@@ -245,8 +247,11 @@ class KeycardSigner:
                             f'after loading a new key, delete {self._pubkey_file}')
         if key_uid in self._pin_rejected or self._rejected_earlier(key_uid):
             self._pin_rejected.add(key_uid)
-            raise CardError('PIN was rejected for this card earlier; fix keycard.pin and restart')
+            raise CardError('PIN was rejected for this card earlier; fix the PIN and restart',
+                            f'or delete {self._rejection_file} to try the same PIN again')
         retries = info.pin_retries
+        if retries == 0:
+            raise CardError('PIN is blocked; unblock it with the PUK')
         if retries is not None and retries <= 1:
             self._pin_rejected.add(key_uid)
             raise CardError(f'only {retries} PIN attempt left; not spending it. '
@@ -254,8 +259,9 @@ class KeycardSigner:
         card.open_secure_channel()
         try:
             verified = card.verify_pin(self._pin)
-        except RuntimeError:
-            verified = False
+        except RuntimeError as e:
+            # keycard raises it for a blocked PIN, which says nothing about this PIN.
+            raise CardError(f'PIN not verified: {e}') from e
         if not verified:
             self._pin_rejected.add(key_uid)
             self._remember_rejection(key_uid)
@@ -338,17 +344,26 @@ class KeycardSigner:
         assert self._pubkey is not None and self._key_uid is not None
         write_private(self._pubkey_file, f'{self._pubkey.hex()}\n{self._key_uid.hex()}\n')
 
-    def _rejection_digest(self, key_uid: bytes) -> str:
-        return hashlib.sha256(key_uid + self._pin.encode()).hexdigest()
-
     def _rejected_earlier(self, key_uid: bytes) -> bool:
-        """Whether this PIN was already refused by this card in an earlier run."""
-        if not self._rejection_file.exists():
+        """Whether an earlier run had this card refuse its PIN, which cannot have changed since."""
+        try:
+            fields = self._rejection_file.read_text().strip().split(maxsplit=1)
+        except FileNotFoundError:
             return False
-        return self._rejection_file.read_text().strip() == self._rejection_digest(key_uid)
+        if len(fields) != 2:
+            # The old record held a hash of the refused PIN; drop it rather than keep it.
+            log.warning('Keycard: dropped an old %s; the PIN will be tried once',
+                        self._rejection_file)
+            self._forget_rejection()
+            return False
+        uid, source = fields
+        if uid != key_uid.hex():
+            return False
+        return self._pin_source is None or source == self._pin_source
 
     def _remember_rejection(self, key_uid: bytes) -> None:
-        write_private(self._rejection_file, self._rejection_digest(key_uid) + '\n')
+        """Nothing derived from the PIN goes in: a refused PIN is often a near miss."""
+        write_private(self._rejection_file, f'{key_uid.hex()} {self._pin_source or "-"}\n')
 
     def _forget_rejection(self) -> None:
         try:

@@ -3,6 +3,7 @@ import asyncio
 import getpass
 import logging
 import os
+import secrets
 import select
 import signal
 import subprocess
@@ -163,18 +164,30 @@ def pubkey_arg(value: str) -> str:
     return value
 
 
-def resolve_pin(cfg: Config) -> str:
+def resolve_pin(cfg: Config, config_path: Path) -> tuple[str, str | None]:
+    """The PIN, and a mark that changes whenever the PIN may have; None when nothing tells."""
     if cfg.keycard.pin:
-        return cfg.keycard.pin
+        return cfg.keycard.pin, file_mark(config_path)
     if os.environ.get(PIN_ENV):
-        return os.environ[PIN_ENV]
+        return os.environ[PIN_ENV], None
     credentials = os.environ.get('CREDENTIALS_DIRECTORY')
     if credentials and (Path(credentials) / PIN_CREDENTIAL).exists():
-        return (Path(credentials) / PIN_CREDENTIAL).read_text().strip()
+        # systemd copies the credential afresh at every start; the file it copies tells.
+        return ((Path(credentials) / PIN_CREDENTIAL).read_text().strip(),
+                file_mark(service.pin_file(config_path.resolve())))
     if sys.stdin.isatty():
-        return getpass.getpass('Keycard PIN: ')
+        # Someone types it, so every run may bring another PIN.
+        return getpass.getpass('Keycard PIN: '), f'prompt {secrets.token_hex(8)}'
     raise CardError(f'no PIN: set keycard.pin, {PIN_ENV}, or a systemd credential '
                     f'named {PIN_CREDENTIAL}')
+
+
+def file_mark(path: Path) -> str | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f'{path.resolve()} {st.st_ino} {st.st_mtime_ns}'
 
 
 def install_service(cfg: Config, config_path: Path) -> int:
@@ -272,8 +285,9 @@ def show_url_command(cfg: Config) -> int:
     return 0
 
 
-def open_card(cfg: Config) -> KeycardSigner:
-    signer = KeycardSigner(cfg.keycard, resolve_pin(cfg), state(cfg))
+def open_card(cfg: Config, config_path: Path) -> KeycardSigner:
+    pin, pin_source = resolve_pin(cfg, config_path)
+    signer = KeycardSigner(cfg.keycard, pin, state(cfg), pin_source=pin_source)
     signer.start()
     if signer.refused:
         log.error('Keycard: refused: %s', signer.refused)
@@ -455,7 +469,7 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
         log.warning('No card: signing with a throwaway key made for this run')
     else:
         try:
-            card = user = open_card(cfg)
+            card = user = open_card(cfg, config_path)
         except CardError as e:
             log.error('Keycard: %s', e)
             return 1
