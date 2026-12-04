@@ -17,6 +17,11 @@ CREDENTIAL = 'pin'
 _ENV = 'KEYCARD_NOSTR_BUNKER_PIN'
 
 
+def six_digits(pin: str) -> bool:
+    """The only form of PIN a Keycard can verify."""
+    return len(pin) == 6 and pin.isascii() and pin.isdigit()
+
+
 def _terminal(text: str) -> str | None:
     return getpass.getpass(text) if sys.stdin.isatty() else None
 
@@ -114,20 +119,30 @@ def _first_source(config_pin: str, config_path: Path, environ: Mapping[str, str]
                   prompt: Callable[[str], str | None]) -> tuple[str, str | None]:
     """The PIN, and a mark that changes whenever the PIN may have; None when nothing tells."""
     if config_pin:
-        return config_pin, _file_mark(config_path)
+        return _checked(config_pin, 'in keycard.pin'), _file_mark(config_path)
     if environ.get(_ENV):
-        return environ[_ENV], None
+        return _checked(environ[_ENV], f'in {_ENV}'), None
     credentials = environ.get('CREDENTIALS_DIRECTORY')
     if credentials and (Path(credentials) / CREDENTIAL).exists():
-        # systemd copies the credential afresh at every start; the file it copies tells.
-        return ((Path(credentials) / CREDENTIAL).read_text().strip(),
-                _file_mark(stored_pin_file(config_path.resolve())))
+        # A decode error would quote the PIN's bytes; a replaced byte is refused as malformed.
+        credential = (Path(credentials) / CREDENTIAL).read_text(errors='replace').strip()
+        if credential:
+            # systemd copies the credential afresh at every start; the file it copies tells.
+            return (_checked(credential, f'in the systemd credential {CREDENTIAL}'),
+                    _file_mark(stored_pin_file(config_path.resolve())))
+        log.warning('Keycard: the systemd credential %s is empty', CREDENTIAL)
     typed = prompt('Keycard PIN: ')
-    if typed is not None:
+    if typed:
         # Someone types it, so every run may bring another PIN.
-        return typed, f'prompt {secrets.token_hex(8)}'
+        return _checked(typed, 'typed at the prompt'), f'prompt {secrets.token_hex(8)}'
     raise CardError(f'no PIN: set keycard.pin, {_ENV}, or a systemd credential '
                     f'named {CREDENTIAL}')
+
+
+def _checked(pin: str, where: str) -> str:
+    if not six_digits(pin):
+        raise CardError(f'the PIN {where} is not six digits, 0 to 9; nothing was sent to the card')
+    return pin
 
 
 def _file_mark(path: Path) -> str | None:

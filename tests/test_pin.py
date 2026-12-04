@@ -1,6 +1,7 @@
 """The card PIN, through CardPin's interface, with real files."""
 
 import hashlib
+import logging
 import os
 import re
 import stat
@@ -11,8 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from keycard_nostr_bunker.errors import CardError
-from keycard_nostr_bunker.pin import (CREDENTIAL, CardPin, service_pin_problem, store_pin,
-                                      stored_pin_file)
+from keycard_nostr_bunker.pin import (CREDENTIAL, CardPin, service_pin_problem, six_digits,
+                                      store_pin, stored_pin_file)
 from keycard_nostr_bunker.state import StateDir
 
 KEY_UID = b'\x01' * 32
@@ -21,6 +22,15 @@ ENV = 'KEYCARD_NOSTR_BUNKER_PIN'
 NO_PIN = 'no PIN: set keycard.pin, KEYCARD_NOSTR_BUNKER_PIN, or a systemd credential named pin'
 EARLIER = 'PIN was rejected for this card earlier; fix the PIN and restart'
 WRONG = 'wrong PIN; not retrying, to keep the card from blocking'
+MALFORMED = 'the PIN {} is not six digits, 0 to 9; nothing was sent to the card'
+EMPTY_CREDENTIAL = 'Keycard: the systemd credential pin is empty'
+FULLWIDTH = '\uff11\uff12\uff13\uff14\uff15\uff16'
+ARABIC_INDIC = '\u0661\u0662\u0663\u0664\u0665\u0666'
+SUPERSCRIPT = '\u00b2\u00b3\u2074\u2075\u2076\u2077'
+NOT_SIX_DIGITS = ['12345', '1234567', '12345a', '12 456', '-12345', FULLWIDTH, ARABIC_INDIC,
+                  SUPERSCRIPT]
+SPACED = [' 123456', '123456 ', '123456\n', '\t123456']
+BLANK = ['   ', '\t']
 
 
 def nobody(text):
@@ -106,10 +116,10 @@ def mode(path):
 
 # where the PIN comes from
 
-def test_a_config_pin_is_used_verbatim_before_every_other_source(rig):
+def test_a_config_pin_is_used_before_every_other_source(rig):
     (rig.credentials / CREDENTIAL).write_text('333333\n')
     environ = {ENV: '222222', 'CREDENTIALS_DIRECTORY': str(rig.credentials)}
-    assert pin_of(rig.resolve(' 1234 56 ', environ, no_prompt)) == ' 1234 56 '
+    assert pin_of(rig.resolve('111111', environ, no_prompt)) == '111111'
 
 
 def test_a_config_pin_is_marked_by_the_config_file(rig):
@@ -119,10 +129,10 @@ def test_a_config_pin_is_marked_by_the_config_file(rig):
     assert record == f'{KEY_UID.hex()} {file_mark(rig.config)}\n'
 
 
-def test_an_environment_pin_is_used_verbatim_before_the_credential_and_the_prompt(rig):
+def test_an_environment_pin_is_used_before_the_credential_and_the_prompt(rig):
     (rig.credentials / CREDENTIAL).write_text('333333\n')
-    environ = {ENV: ' 222222 ', 'CREDENTIALS_DIRECTORY': str(rig.credentials)}
-    assert pin_of(rig.resolve('', environ, no_prompt)) == ' 222222 '
+    environ = {ENV: '222222', 'CREDENTIALS_DIRECTORY': str(rig.credentials)}
+    assert pin_of(rig.resolve('', environ, no_prompt)) == '222222'
 
 
 def test_an_environment_pin_has_no_mark(rig):
@@ -135,10 +145,30 @@ def test_a_credential_is_stripped_and_used_before_the_prompt(rig):
     assert pin_of(rig.resolve('', environ, no_prompt)) == '333333'
 
 
-def test_an_empty_credential_is_the_pin(rig):
-    (rig.credentials / CREDENTIAL).write_text('\n')
+@pytest.mark.parametrize('stored', ['\t333333\r\n', '\n\n333333  '])
+def test_a_credential_with_whitespace_around_six_digits_is_accepted(rig, stored):
+    (rig.credentials / CREDENTIAL).write_text(stored)
     environ = {'CREDENTIALS_DIRECTORY': str(rig.credentials)}
-    assert pin_of(rig.resolve(environ=environ, prompt=no_prompt)) == ''
+    assert pin_of(rig.resolve(environ=environ, prompt=no_prompt)) == '333333'
+
+
+@pytest.mark.parametrize('stored', ['', '\n', ' \t \r\n'])
+def test_an_empty_credential_is_skipped_with_a_warning_and_the_prompt_asked(rig, caplog, stored):
+    (rig.credentials / CREDENTIAL).write_text(stored)
+    asked = []
+    card_pin = rig.resolve(environ={'CREDENTIALS_DIRECTORY': str(rig.credentials)},
+                           prompt=lambda text: asked.append(text) or '444444')
+    assert pin_of(card_pin) == '444444' and asked == ['Keycard PIN: ']
+    assert caplog.record_tuples == [('keycard_nostr_bunker.pin', logging.WARNING,
+                                     EMPTY_CREDENTIAL)]
+
+
+def test_an_empty_credential_without_a_terminal_is_no_pin(rig, caplog):
+    (rig.credentials / CREDENTIAL).write_text('\n')
+    with pytest.raises(CardError) as e:
+        rig.resolve(environ={'CREDENTIALS_DIRECTORY': str(rig.credentials)})
+    assert str(e.value) == NO_PIN and e.value.fix == ''
+    assert caplog.messages == [EMPTY_CREDENTIAL]
 
 
 def test_a_credential_is_marked_by_the_stored_pin_next_to_the_resolved_config(rig, linked):
@@ -163,8 +193,11 @@ def test_a_credentials_directory_without_the_pin_falls_through_to_the_prompt(rig
     assert pin_of(card_pin) == '444444' and asked == ['Keycard PIN: ']
 
 
-def test_an_empty_typed_pin_is_the_pin(rig):
-    assert pin_of(rig.resolve(prompt=lambda text: '')) == ''
+def test_enter_at_the_prompt_is_no_pin_and_nothing_is_recorded(rig):
+    with pytest.raises(CardError) as e:
+        rig.resolve(prompt=lambda text: '')
+    assert str(e.value) == NO_PIN and e.value.fix == ''
+    assert not rig.record.exists()
 
 
 def test_a_typed_pin_gets_a_new_mark_every_run(rig):
@@ -196,6 +229,105 @@ def test_the_default_prompt_asks_at_a_terminal(rig, monkeypatch):
                         lambda text: asked.append(text) or '555555')
     card_pin = CardPin.resolve('', rig.config, StateDir(rig.path / 'state'), environ={})
     assert pin_of(card_pin) == '555555' and asked == ['Keycard PIN: ']
+
+
+# the PIN's form
+
+@pytest.mark.parametrize('pin', ['123456', '000000'])
+def test_six_ascii_digits_are_six_digits(pin):
+    assert six_digits(pin)
+
+
+@pytest.mark.parametrize('pin', ['', '12345', '1234567', '12345a', ' 123456', '123456 ',
+                                 '123456\n', '12 456', '-12345', '+12345', FULLWIDTH,
+                                 ARABIC_INDIC, SUPERSCRIPT])
+def test_anything_else_is_not_six_digits(pin):
+    assert not six_digits(pin)
+
+
+def from_config(rig, pin):
+    return {'config_pin': pin, 'prompt': no_prompt}
+
+
+def from_environment(rig, pin):
+    return {'environ': {ENV: pin}, 'prompt': no_prompt}
+
+
+def from_credential(rig, pin):
+    (rig.credentials / CREDENTIAL).write_text(pin + '\n')
+    return {'environ': {'CREDENTIALS_DIRECTORY': str(rig.credentials)}, 'prompt': no_prompt}
+
+
+def from_prompt(rig, pin):
+    return {'prompt': lambda text: pin}
+
+
+SOURCES = [(from_config, 'in keycard.pin'), (from_environment, f'in {ENV}'),
+           (from_credential, 'in the systemd credential pin'),
+           (from_prompt, 'typed at the prompt')]
+
+
+def refused_for_its_form(rig, source, where, pin):
+    with pytest.raises(CardError) as e:
+        rig.resolve(**source(rig, pin))
+    assert str(e.value) == MALFORMED.format(where) and e.value.fix == ''
+
+
+@pytest.mark.parametrize('pin', NOT_SIX_DIGITS + SPACED + BLANK)
+@pytest.mark.parametrize('source, where', [s for s in SOURCES if s[0] is not from_credential])
+def test_a_pin_that_is_not_six_digits_is_refused_and_its_source_named(rig, source, where, pin):
+    refused_for_its_form(rig, source, where, pin)
+
+
+@pytest.mark.parametrize('pin', NOT_SIX_DIGITS + [' 12345 ', '\t1234567'])
+def test_a_credential_that_is_not_six_digits_is_refused_and_named(rig, pin):
+    refused_for_its_form(rig, from_credential, 'in the systemd credential pin', pin)
+
+
+def test_a_non_utf8_credential_is_refused_and_named(rig):
+    (rig.credentials / CREDENTIAL).write_bytes(b'123\xe9567\n')
+    with pytest.raises(CardError) as e:
+        rig.resolve(environ={'CREDENTIALS_DIRECTORY': str(rig.credentials)}, prompt=no_prompt)
+    assert str(e.value) == MALFORMED.format('in the systemd credential pin')
+
+
+def test_a_malformed_typed_pin_is_not_asked_again(rig):
+    asked = []
+    with pytest.raises(CardError, match=re.escape(MALFORMED.format('typed at the prompt'))):
+        rig.resolve(prompt=lambda text: asked.append(text) or '12345')
+    assert asked == ['Keycard PIN: ']
+
+
+@pytest.mark.parametrize('pin', ['12345', '   '])
+def test_a_malformed_config_pin_stops_the_start_although_later_sources_hold_a_pin(rig, pin):
+    (rig.credentials / CREDENTIAL).write_text('333333\n')
+    environ = {ENV: '222222', 'CREDENTIALS_DIRECTORY': str(rig.credentials)}
+    with pytest.raises(CardError, match=re.escape(MALFORMED.format('in keycard.pin'))):
+        rig.resolve(pin, environ, no_prompt)
+
+
+@pytest.mark.parametrize('pin', ['2222222', '   '])
+def test_a_malformed_environment_pin_stops_the_start_although_later_sources_hold_a_pin(rig, pin):
+    (rig.credentials / CREDENTIAL).write_text('333333\n')
+    environ = {ENV: pin, 'CREDENTIALS_DIRECTORY': str(rig.credentials)}
+    with pytest.raises(CardError, match=re.escape(MALFORMED.format(f'in {ENV}'))):
+        rig.resolve('', environ, no_prompt)
+
+
+def test_a_malformed_credential_stops_the_start_before_the_prompt(rig):
+    (rig.credentials / CREDENTIAL).write_text('33333a\n')
+    environ = {ENV: '', 'CREDENTIALS_DIRECTORY': str(rig.credentials)}
+    with pytest.raises(CardError,
+                       match=re.escape(MALFORMED.format('in the systemd credential pin'))):
+        rig.resolve('', environ, no_prompt)
+
+
+@pytest.mark.parametrize('source, where', SOURCES)
+def test_a_malformed_pin_leaves_the_record_as_it_was(rig, source, where):
+    rig.record.parent.mkdir()
+    rig.record.write_text(f'{KEY_UID.hex()} -\n')
+    refused_for_its_form(rig, source, where, '12345')
+    assert rig.record.read_text() == f'{KEY_UID.hex()} -\n'
 
 
 # when the PIN may be sent

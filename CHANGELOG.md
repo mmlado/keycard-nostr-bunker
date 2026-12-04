@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A blocked PIN is refused as blocked, with the PUK as the way out, instead of being recorded as a wrong PIN (#17)
+- A PIN that is not six digits, 0 to 9, is refused at start with its source named in the log, and is no longer sent to the card. An empty `pin` credential and Enter at the prompt count as no PIN, and setup no longer accepts digits of other scripts (#22)
 
 ## [0.1.0] - 2026-10-22
 

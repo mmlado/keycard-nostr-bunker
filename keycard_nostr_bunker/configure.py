@@ -16,11 +16,10 @@ from typing import Any, Callable
 
 from .config import USUAL_KINDS, Config, KeycardConfig, SigningConfig, load_config
 from .config import normalize_relay_url
-from .pin import store_pin, stored_pin_file
+from .pin import six_digits, store_pin, stored_pin_file
 from .state import write_private
 
 TEMPLATE = 'config.example.toml'
-PIN = re.compile(r'\d{6}')
 CA_KEY = re.compile(r'0[23][0-9a-f]{64}')
 
 Ask = Callable[[str], str]
@@ -161,7 +160,7 @@ def _pin(ask: Ask, secret: Ask, say: Say, path: Path) -> str:
         return ''
     while True:
         pin = secret('Card PIN: ')
-        if not PIN.fullmatch(pin):
+        if not six_digits(pin):
             say('The PIN is 6 digits')
         elif secret('Card PIN again: ') != pin:
             say('The two PINs differ')
