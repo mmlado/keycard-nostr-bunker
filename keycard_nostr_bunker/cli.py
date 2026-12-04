@@ -313,6 +313,10 @@ async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
 
     admission = open_admission(cfg, approver, on_rotate=rotated)
     log.info('Admitted clients: %d', len(admission.clients()))
+    waiting = len(admission.pending())
+    if approver is None and waiting:
+        log.warning('Clients waiting for approval: %d; with approve_clients off they need a '
+                    'current URL, or keycard-nostr-bunker clients approve <pubkey>', waiting)
     bunker = Bunker(transport, user, cfg.signing, admission, ReplayWindow(state(cfg).seen))
     pool = RelayPool(cfg.relay.urls, transport.pubkey.hex(), bunker.handle, relay_factory)
     if stop is None:

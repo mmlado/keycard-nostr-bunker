@@ -283,12 +283,14 @@ class Admission:
 
         A client that already presented the secret and waits for approval is
         not asked for it again, because rotation may have replaced it since.
+        Without an approver nobody waits: a client parked while approval was
+        on needs the current secret.
         """
         rotated = parked = False
         with self._locks.held():
             if self.admitted(client):
                 return 'ack'
-            record = self._pending.get(client)
+            record = self._pending.get(client) if self._approver is not None else None
             if record is None:
                 # Compare and rotate under one lock, so one URL admits one client.
                 if not self._secret.matches(secret):

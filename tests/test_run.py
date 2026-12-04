@@ -106,6 +106,21 @@ def test_without_a_terminal_new_clients_wait(tmp_path, monkeypatch):
     assert [r.pubkey for r in open_admission(cfg).pending()] == [CLIENT.pubkey.hex()]
 
 
+def test_with_approval_turned_off_a_waiting_client_needs_a_current_url(tmp_path, monkeypatch,
+                                                                       caplog):
+    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+    cfg = config(tmp_path, approve_clients=True, rotate_secret=True)
+    secret = open_admission(cfg).secret
+    connect = [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])]
+    serve(cfg, connect)
+    cfg.connection.approve_clients = False
+    caplog.clear()
+    transport, (a, b) = serve(cfg, connect)
+    assert 'Clients waiting for approval: 1' in caplog.text
+    assert answer(transport, b.sent)['error'] == 'invalid secret'
+    assert not open_admission(cfg).admitted(CLIENT.pubkey.hex())
+
+
 def test_in_a_terminal_the_prompt_decides(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=True))
     asked = []

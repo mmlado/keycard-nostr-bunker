@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - `pin.rejected` no longer holds a hash of the refused PIN, which could be brute-forced offline from the state directory. It holds the card's key UID and where the PIN came from; a record in the old format is deleted at start (#17)
+- With `approve_clients` off, a client still in `pending` from a run with it on needs the current secret, as any new client does; it was admitted with any secret or none. The bunker warns at start when clients are waiting and approval is off (#18)
 
 ### Changed
 
