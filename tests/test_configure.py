@@ -98,6 +98,16 @@ def test_bad_answers_are_asked_again(tmp_path):
     assert (tmp_path / 'pin').read_text() == '123456\n'
 
 
+def test_setup_refuses_digits_of_another_script_and_asks_again(tmp_path):
+    path = tmp_path / 'config.toml'
+    told = []
+    secret = answers('\u0661\u0662\u0663\u0664\u0665\u0666', '123456', '123456')
+    setup(path, answers('', '', '', '', 'y'), secret, told.append)
+    assert told.count('The PIN is 6 digits') == 1
+    assert secret.asked == ['Card PIN: ', 'Card PIN: ', 'Card PIN again: ']
+    assert (tmp_path / 'pin').read_text() == '123456\n'
+
+
 def test_rerun_keeps_what_it_does_not_ask_and_backs_up(tmp_path):
     path = tmp_path / 'config.toml'
     old = ('[relay]\nurls = ["wss://mine.example"]\n'

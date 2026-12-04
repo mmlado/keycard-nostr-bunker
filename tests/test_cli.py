@@ -283,8 +283,34 @@ def test_a_start_without_a_pin_source_stops_before_the_relays(tmp_path, monkeypa
                                    'or a systemd credential named pin')
 
 
+def test_a_start_with_a_pin_of_five_digits_stops_before_the_relays(tmp_path, monkeypatch,
+                                                                   caplog, capsys):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n[keycard]\npin = "12345"\n')
+    transport = SoftwareSigner.generate()
+    transport.save(tmp_path / 'signer.key')
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(isatty=lambda: False))
+
+    def unreachable(*args, **kwargs):
+        pytest.fail('went past a PIN that is not six digits')
+
+    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', unreachable)
+    monkeypatch.setattr(cli, 'KeycardSigner', unreachable)
+    monkeypatch.setattr(cli, 'run', unreachable)
+    assert main(['run', *c]) == 1
+    assert caplog.messages[-1] == ('Keycard: the PIN in keycard.pin is not six digits, 0 to 9; '
+                                   'nothing was sent to the card')
+    out = capsys.readouterr()
+    shown = caplog.text + out.out + out.err
+    # Paths and the random transport key are not the PIN, whatever digits they hold.
+    for other in (str(tmp_path.resolve()), str(tmp_path), transport.pubkey.hex()):
+        shown = shown.replace(other, '')
+    assert '12345' not in shown
+
+
 def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
-    c = config(tmp_path, '[keycard]\npin = " 123456"\n')
+    c = config(tmp_path, '[keycard]\npin = "123456"\n')
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass',
@@ -305,4 +331,4 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
     cli.open_card(cli.load_config(path), path)
     tried = []
     signers[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
-    assert tried == [' 123456']
+    assert tried == ['123456']

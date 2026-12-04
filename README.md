@@ -210,7 +210,7 @@ The bunker starts whether or not the card is inserted and watches the readers. W
 
 If another program uses the card while the bunker runs, the session is reopened on the next request. A wrong PIN is tried once: `pin.rejected` remembers the refusal across restarts, and the bunker tries again only once the PIN's source changes, that is the config or the `pin` file next to it is edited, or after you delete `pin.rejected`. A PIN from `KEYCARD_NOSTR_BUNKER_PIN` is tried again only after the delete, and a PIN typed at the prompt is always tried. When the card reports a single attempt left, the bunker does not spend it, and a blocked PIN needs the PUK. A refused card shows up in the log with the reason, and clients get `Keycard refused: ...`.
 
-The PIN comes from the first of: `keycard.pin` in the config, the `KEYCARD_NOSTR_BUNKER_PIN` environment variable, a systemd credential named `pin`, a prompt when running in a terminal.
+The PIN comes from the first of: `keycard.pin` in the config, the `KEYCARD_NOSTR_BUNKER_PIN` environment variable, a systemd credential named `pin`, a prompt when running in a terminal. An empty source is skipped. The PIN is six digits, 0 to 9: a source that holds anything else stops the start, the log names that source, and nothing is sent to the card.
 
 ### As a service
 
