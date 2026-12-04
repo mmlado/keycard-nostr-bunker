@@ -1,5 +1,6 @@
 import logging
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -212,54 +213,96 @@ def test_init_needs_a_terminal(no_config, caplog):
 
 
 @pytest.fixture
-def pin_env(monkeypatch):
-    for name in (cli.PIN_ENV, 'CREDENTIALS_DIRECTORY'):
-        monkeypatch.delenv(name, raising=False)
-    return monkeypatch
+def installs(monkeypatch, tmp_path):
+    """Stands in for service.install; the unit directory and systemctl are blocked as well."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(cli.service, '_systemctl', lambda *a: pytest.fail('reached systemctl'))
+    calls = []
+    monkeypatch.setattr(cli.service, 'install', lambda path: calls.append(path) or path)
+    return calls
 
 
-def rewrite(path, text):
-    """A new file in its place, as editors and write_private leave it."""
-    new = path.with_name(path.name + '.new')
-    new.write_text(text)
-    new.replace(path)
+def test_service_install_without_a_pin_anywhere_is_refused(tmp_path, installs, caplog):
+    c = config(tmp_path)
+    assert main(['service', 'install', *c]) == 1
+    stored = (tmp_path / 'config.toml').resolve().with_name('pin')
+    assert caplog.messages[-1] == (
+        f'A service has no terminal to ask for the PIN. Either write the PIN to {stored} '
+        f'(mode 0600), or set keycard.pin in {c[1]} and chmod 600 that file')
+    assert installs == []
 
 
-def test_a_pin_in_the_config_is_marked_by_the_config_file(tmp_path, pin_env):
-    path = tmp_path / 'config.toml'
-    path.write_text('[keycard]\npin = "123456"\n')
-    path.chmod(0o600)
-    cfg = cli.load_config(path)
-    pin, first = cli.resolve_pin(cfg, path)
-    assert pin == '123456' and first == cli.resolve_pin(cfg, path)[1]
-    assert '123456' not in first
-    rewrite(path, '[keycard]\npin = "654321"\n')
-    assert cli.resolve_pin(cfg, path)[1] != first
+def test_service_install_names_the_config_as_given(tmp_path, installs, caplog):
+    config(tmp_path)
+    link = tmp_path / 'elsewhere' / 'config.toml'
+    link.parent.mkdir()
+    link.symlink_to(tmp_path / 'config.toml')
+    assert main(['service', 'install', '-c', str(link)]) == 1
+    assert caplog.messages[-1].endswith(f'or set keycard.pin in {link} and chmod 600 that file')
+    assert installs == []
 
 
-def test_a_systemd_credential_is_marked_by_the_file_it_copies(tmp_path, pin_env):
-    path = tmp_path / 'config.toml'
-    path.write_text('')
-    credentials = tmp_path / 'credentials'
-    credentials.mkdir()
-    (credentials / 'pin').write_text('123456\n')
+def test_service_install_with_a_stored_pin_others_read_is_refused(tmp_path, installs, caplog):
+    c = config(tmp_path, '[keycard]\npin = "123456"\n')
+    stored = (tmp_path / 'config.toml').resolve().with_name('pin')
+    stored.write_text('123456\n')
+    stored.chmod(0o640)
+    assert main(['service', 'install', *c]) == 1
+    assert caplog.messages[-1] == f'{stored} is readable by other users; run: chmod 600 {stored}'
+    assert installs == []
+
+
+def test_service_install_with_a_pin_in_the_config(tmp_path, installs):
+    c = config(tmp_path, '[keycard]\npin = "123456"\n')
+    assert main(['service', 'install', *c]) == 0
+    assert installs == [tmp_path / 'config.toml']
+
+
+def test_service_install_with_a_private_stored_pin(tmp_path, installs):
+    c = config(tmp_path)
     (tmp_path / 'pin').write_text('123456\n')
-    pin_env.setenv('CREDENTIALS_DIRECTORY', str(credentials))
-    cfg = cli.load_config(path)
-    pin, first = cli.resolve_pin(cfg, path)
-    assert pin == '123456' and str(tmp_path / 'pin') in first
-    rewrite(tmp_path / 'pin', '654321\n')
-    assert cli.resolve_pin(cfg, path)[1] != first
+    (tmp_path / 'pin').chmod(0o600)
+    assert main(['service', 'install', *c]) == 0
+    assert installs == [tmp_path / 'config.toml']
 
 
-def test_an_environment_pin_has_no_mark_and_a_typed_one_a_new_one_each_run(tmp_path, pin_env):
-    path = tmp_path / 'config.toml'
-    path.write_text('')
-    cfg = cli.load_config(path)
-    pin_env.setenv(cli.PIN_ENV, '123456')
-    assert cli.resolve_pin(cfg, path) == ('123456', None)
-    pin_env.delenv(cli.PIN_ENV)
-    pin_env.setattr(sys.stdin, 'isatty', lambda: True, raising=False)
-    pin_env.setattr(cli.getpass, 'getpass', lambda prompt: '123456')
-    marks = {cli.resolve_pin(cfg, path)[1] for _ in range(3)}
-    assert len(marks) == 3 and all(m.startswith('prompt ') for m in marks)
+def test_a_start_without_a_pin_source_stops_before_the_relays(tmp_path, monkeypatch, caplog):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n')
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(isatty=lambda: False))
+
+    def unreachable(*args, **kwargs):
+        pytest.fail('went past the PIN without one')
+
+    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', unreachable)
+    monkeypatch.setattr(cli, 'KeycardSigner', unreachable)
+    monkeypatch.setattr(cli, 'run', unreachable)
+    assert main(['run', *c]) == 1
+    assert caplog.messages[-1] == ('Keycard: no PIN: set keycard.pin, KEYCARD_NOSTR_BUNKER_PIN, '
+                                   'or a systemd credential named pin')
+
+
+def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
+    c = config(tmp_path, '[keycard]\npin = " 123456"\n')
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass',
+                        lambda text: pytest.fail('asked for the PIN'))
+    signers = []
+
+    class Signer:
+        refused, present = None, True
+
+        def __init__(self, cfg, pin, state):
+            signers.append(pin)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(cli, 'KeycardSigner', Signer)
+    path = cli.Path(c[1])
+    cli.open_card(cli.load_config(path), path)
+    tried = []
+    signers[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
+    assert tried == [' 123456']

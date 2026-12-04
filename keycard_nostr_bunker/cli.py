@@ -1,9 +1,7 @@
 import argparse
 import asyncio
-import getpass
 import logging
 import os
-import secrets
 import select
 import signal
 import subprocess
@@ -21,6 +19,7 @@ from .config import Config, load_config
 from .configure import SetupCancelled, setup, write_template
 from .nip46 import Bunker
 from .perms import Permissions
+from .pin import CardPin, service_pin_problem
 from .relay import RelayConn, RelayFactory, RelayPool
 from .signer import Signer, SoftwareSigner
 from .replay import ReplayWindow
@@ -28,8 +27,6 @@ from .state import StateDir
 
 log = logging.getLogger('keycard_nostr_bunker')
 
-PIN_ENV = 'KEYCARD_NOSTR_BUNKER_PIN'
-PIN_CREDENTIAL = 'pin'
 APPROVAL_TIMEOUT = 60
 LOG_FORMAT = '%(asctime)s [%(levelname)s] %(message)s'
 LOCAL_CONFIG = Path('config.toml')
@@ -164,41 +161,10 @@ def pubkey_arg(value: str) -> str:
     return value
 
 
-def resolve_pin(cfg: Config, config_path: Path) -> tuple[str, str | None]:
-    """The PIN, and a mark that changes whenever the PIN may have; None when nothing tells."""
-    if cfg.keycard.pin:
-        return cfg.keycard.pin, file_mark(config_path)
-    if os.environ.get(PIN_ENV):
-        return os.environ[PIN_ENV], None
-    credentials = os.environ.get('CREDENTIALS_DIRECTORY')
-    if credentials and (Path(credentials) / PIN_CREDENTIAL).exists():
-        # systemd copies the credential afresh at every start; the file it copies tells.
-        return ((Path(credentials) / PIN_CREDENTIAL).read_text().strip(),
-                file_mark(service.pin_file(config_path.resolve())))
-    if sys.stdin.isatty():
-        # Someone types it, so every run may bring another PIN.
-        return getpass.getpass('Keycard PIN: '), f'prompt {secrets.token_hex(8)}'
-    raise CardError(f'no PIN: set keycard.pin, {PIN_ENV}, or a systemd credential '
-                    f'named {PIN_CREDENTIAL}')
-
-
-def file_mark(path: Path) -> str | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return f'{path.resolve()} {st.st_ino} {st.st_mtime_ns}'
-
-
 def install_service(cfg: Config, config_path: Path) -> int:
-    pin_file = service.pin_file(config_path.resolve())
-    if not cfg.keycard.pin and not pin_file.exists():
-        log.error('A service has no terminal to ask for the PIN. Either write the PIN to %s '
-                  '(mode 0600), or set keycard.pin in %s and chmod 600 that file',
-                  pin_file, config_path)
-        return 1
-    if pin_file.exists() and os.stat(pin_file).st_mode & 0o077:
-        log.error('%s is readable by other users; run: chmod 600 %s', pin_file, pin_file)
+    problem = service_pin_problem(cfg.keycard.pin, config_path)
+    if problem:
+        log.error('%s', problem)
         return 1
     try:
         path = service.install(config_path)
@@ -286,8 +252,8 @@ def show_url_command(cfg: Config) -> int:
 
 
 def open_card(cfg: Config, config_path: Path) -> KeycardSigner:
-    pin, pin_source = resolve_pin(cfg, config_path)
-    signer = KeycardSigner(cfg.keycard, pin, state(cfg), pin_source=pin_source)
+    pin = CardPin.resolve(cfg.keycard.pin, config_path, state(cfg))
+    signer = KeycardSigner(cfg.keycard, pin, state(cfg))
     signer.start()
     if signer.refused:
         log.error('Keycard: refused: %s', signer.refused)
