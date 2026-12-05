@@ -367,6 +367,21 @@ def test_wrong_pin_tried_once_and_remembered_across_a_reinsertion(rig, caplog):
     assert f'delete {rig.path / "pin.rejected"}' in caplog.text
 
 
+def test_a_wrong_pin_is_remembered_for_every_card_that_refused_it(rig):
+    signer = rig.make(pin='000000')
+    assert 'wrong PIN' in signer.refused
+    signer.detach(READER)
+    rig.state['card_kwargs'] = {'key_uid': b'\x02' * 32}
+    signer.attach(READER)
+    assert 'wrong PIN' in signer.refused
+    assert verify_calls(rig.cards[1]) == [('verify_pin', '000000')]
+    signer.stop()
+    rig.state['card_kwargs'] = {}
+    restarted = rig.make(pin='000000')
+    assert not restarted.present and 'rejected for this card earlier' in restarted.refused
+    assert rig.cards[2].key_uid == KEY_UID and verify_calls(rig.cards[2]) == []
+
+
 def test_last_pin_attempt_is_not_spent(rig):
     rig.state['card_kwargs'] = {'pin_retries': 1}
     signer = rig.make()

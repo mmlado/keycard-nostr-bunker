@@ -142,7 +142,7 @@ Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 d
 | `admission.lock` | lets the bunker and the `clients` commands take turns changing `clients`, `pending` and `secret` |
 | `seen` | ids of recent requests from known clients, so a restart does not serve them twice |
 | `user.pubkey` | your public key and the card's key UID |
-| `pin.rejected` | after a wrong PIN, the card's key UID and where the PIN came from, nothing derived from the PIN; removed by a successful one |
+| `pin.rejected` | one line for each card that refused the PIN: its key UID and where the PIN came from, nothing derived from the PIN; a card's line is removed when its PIN verifies |
 
 ## Running
 

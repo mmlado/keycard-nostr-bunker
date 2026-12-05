@@ -332,9 +332,9 @@ def test_a_malformed_pin_leaves_the_record_as_it_was(rig, source, where):
 
 # when the PIN may be sent
 
-def test_a_verified_pin_is_sent_once_and_clears_any_record(rig):
+def test_a_verified_pin_is_sent_once_and_clears_its_card_record(rig):
     rig.record.parent.mkdir()
-    rig.record.write_text(f'{OTHER_UID.hex()} -\n')
+    rig.record.write_text(f'{KEY_UID.hex()} -\n')
     card = Card()
     rig.resolve('123456').unlock(KEY_UID, 3, card)
     assert card.tried == ['123456'] and not rig.record.exists()
@@ -554,6 +554,150 @@ def test_an_old_record_is_not_read_while_the_card_is_refused_this_run(rig, caplo
     with pytest.raises(CardError, match=EARLIER):
         card_pin.unlock(KEY_UID, 3, Card())
     assert rig.record.read_text() == '\n' and caplog.messages == []
+
+
+# the record of several cards
+
+def line(key_uid, mark):
+    return f'{key_uid.hex()} {mark}\n'
+
+
+def refused_by(card_pin, key_uid):
+    with pytest.raises(CardError, match=WRONG):
+        card_pin.unlock(key_uid, 3, lambda pin: False)
+
+
+def refused_after_a_restart(rig, key_uid, config_pin='000000', **source):
+    card = Card()
+    with pytest.raises(CardError, match=EARLIER):
+        rig.resolve(config_pin, **source).unlock(key_uid, 3, card)
+    assert card.tried == []
+
+
+@pytest.mark.parametrize('restart', [False, True], ids=['one run', 'a restart between'])
+def test_every_card_that_refused_the_pin_is_refused_after_a_restart(rig, restart):
+    card_pin = rig.resolve('000000')
+    refused_by(card_pin, KEY_UID)
+    if restart:
+        card_pin = rig.resolve('000000')
+    refused_by(card_pin, OTHER_UID)
+    record = line(KEY_UID, file_mark(rig.config)) + line(OTHER_UID, file_mark(rig.config))
+    assert rig.record.read_text() == record
+    refused_after_a_restart(rig, KEY_UID)
+    refused_after_a_restart(rig, OTHER_UID)
+    assert rig.record.read_text() == record
+
+
+def test_a_record_of_one_card_from_before_is_honoured_and_kept(rig):
+    old = f'{KEY_UID.hex()} {file_mark(rig.config)}\n'
+    rig.record.parent.mkdir()
+    rig.record.write_text(old)
+    refused_after_a_restart(rig, KEY_UID)
+    refused_by(rig.resolve('000000'), OTHER_UID)
+    assert rig.record.read_text() == old + line(OTHER_UID, file_mark(rig.config))
+    refused_after_a_restart(rig, KEY_UID)
+
+
+def test_a_verified_pin_removes_only_its_card_line(rig):
+    refused_by(rig.resolve('000000'), OTHER_UID)
+    refused_by(rig.resolve(environ={ENV: '000000'}), KEY_UID)
+    other = line(OTHER_UID, file_mark(rig.config))
+    card = Card()
+    rig.resolve('123456').unlock(KEY_UID, 3, card)
+    assert card.tried == ['123456'] and rig.record.read_text() == other
+    refused_after_a_restart(rig, OTHER_UID)
+    touch(rig.config)
+    rig.resolve('123456').unlock(OTHER_UID, 3, card)
+    assert card.tried == ['123456', '123456'] and not rig.record.exists()
+
+
+def test_a_verified_pin_for_a_card_without_a_line_leaves_the_record_untouched(rig):
+    refused_by(rig.resolve('000000'), OTHER_UID)
+    st = rig.record.stat()
+    before = rig.record.read_text(), st.st_ino, st.st_mtime_ns
+    card = Card()
+    rig.resolve('123456').unlock(KEY_UID, 3, card)
+    st = rig.record.stat()
+    assert card.tried == ['123456']
+    assert (rig.record.read_text(), st.st_ino, st.st_mtime_ns) == before
+
+
+def test_a_card_refused_again_with_another_mark_has_one_line_and_the_others_are_kept(rig):
+    refused_by(rig.resolve('000000'), KEY_UID)
+    refused_by(rig.resolve('000000'), OTHER_UID)
+    other = line(OTHER_UID, file_mark(rig.config))
+    touch(rig.config)
+    card = Card()
+    with pytest.raises(CardError, match=WRONG):
+        rig.resolve('000000').unlock(KEY_UID, 3, card)
+    assert card.tried == ['000000']
+    assert rig.record.read_text() == other + line(KEY_UID, file_mark(rig.config))
+    refused_after_a_restart(rig, KEY_UID)
+
+
+@pytest.mark.parametrize('text', [f'{KEY_UID.hex()} -\n{OTHER_UID.hex()}\n',
+                                  f'{OTHER_UID.hex()}\n{KEY_UID.hex()} -\n', '\n \t\n'],
+                         ids=['one field last', 'one field first', 'blank lines only'])
+def test_a_record_with_a_line_of_one_field_or_no_line_is_dropped_whole(rig, caplog, text):
+    rig.record.parent.mkdir()
+    rig.record.write_text(text)
+    card = Card()
+    rig.resolve(environ={ENV: '123456'}).unlock(KEY_UID, 3, card)
+    assert card.tried == ['123456'] and not rig.record.exists()
+    assert caplog.messages == [f'Keycard: dropped an old {rig.record}; the PIN will be tried once']
+
+
+def test_blank_lines_and_whitespace_around_lines_are_ignored(rig, caplog):
+    text = f'\n{KEY_UID.hex()} -\r\n \t\n  {OTHER_UID.hex()}\t- \r\n\n'
+    rig.record.parent.mkdir()
+    rig.record.write_bytes(text.encode())
+    refused_after_a_restart(rig, KEY_UID, '', environ={ENV: '000000'})
+    refused_after_a_restart(rig, OTHER_UID, '', environ={ENV: '000000'})
+    assert rig.record.read_bytes() == text.encode() and caplog.messages == []
+
+
+def test_a_carriage_return_inside_a_mark_does_not_end_its_line(rig):
+    config = rig.path / 'carriage\rreturn' / 'config.toml'
+    config.parent.mkdir()
+    config.write_text('')
+    refused_by(rig.resolve('000000', path=config), KEY_UID)
+    assert rig.record.read_bytes() == line(KEY_UID, file_mark(config)).encode()
+    refused_after_a_restart(rig, KEY_UID, path=config)
+
+
+def test_of_two_lines_for_one_card_the_last_counts(rig):
+    marked, unmarked = line(KEY_UID, file_mark(rig.config)), line(KEY_UID, '-')
+    rig.record.parent.mkdir()
+    rig.record.write_text(unmarked + marked)
+    refused_after_a_restart(rig, KEY_UID, '123456')
+    rig.record.write_text(marked + unmarked)
+    card = Card()
+    rig.resolve('123456').unlock(KEY_UID, 3, card)
+    assert card.tried == ['123456'] and not rig.record.exists()
+
+
+def test_a_config_path_with_a_line_break_is_recorded_without_a_mark(rig):
+    config = rig.path / 'line\nbreak' / 'config.toml'
+    config.parent.mkdir()
+    config.write_text('')
+    refused_by(rig.resolve('000000', path=config), KEY_UID)
+    assert rig.record.read_text() == line(KEY_UID, '-')
+    refused_after_a_restart(rig, KEY_UID, path=config)
+    rewrite(config, '[keycard]\n')
+    refused_after_a_restart(rig, KEY_UID, path=config)
+    rig.record.unlink()
+    card = Card('000000')
+    rig.resolve('000000', path=config).unlock(KEY_UID, 3, card)
+    assert card.tried == ['000000']
+
+
+def test_a_record_of_several_cards_is_private_and_holds_only_key_uids_and_marks(rig):
+    rig.record.parent.mkdir()
+    rig.record.write_text(line(KEY_UID, file_mark(rig.config)))
+    rig.record.chmod(0o644)
+    refused_by(rig.resolve(environ={ENV: '000000'}), OTHER_UID)
+    assert rig.record.read_text() == line(KEY_UID, file_mark(rig.config)) + line(OTHER_UID, '-')
+    assert mode(rig.record) == 0o600
 
 
 # the stored PIN

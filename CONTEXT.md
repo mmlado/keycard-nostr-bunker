@@ -15,7 +15,7 @@ A value tied to a PIN source that differs whenever the PIN from that source may 
 _Avoid_: pin source (that is the place, not the mark), fingerprint, hash
 
 **PIN rejection record**:
-The state file `pin.rejected`: the key UID of a card that rejected the PIN, with the source mark of that PIN.
+The state file `pin.rejected`: for each card that rejected the PIN, its key UID with the source mark of that PIN.
 _Avoid_: rejection file, PIN hash, lockout file
 
 **Stored PIN**:
