@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import itertools
 import logging
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -204,6 +205,21 @@ def test_publish_after_the_relay_is_gone_is_refused(caplog):
 
     url = asyncio.run(main())
     assert lines(caplog, 'dropping') == [('WARNING', f'{url}: not connected, dropping message')]
+
+
+def test_a_publish_that_the_relay_cuts_off_is_refused(caplog):
+    async def main():
+        async with StandInRelay() as relay, running(relay) as conn:
+            await relay.next_message()
+            # More than a socket takes at once, and compression does not shrink it.
+            reply = {'content': os.urandom(16 << 20).hex()}
+            relay.abort()
+            return relay.url, await conn.publish(reply)
+
+    url, published = asyncio.run(main())
+    assert published is False
+    [(level, line)] = lines(caplog, 'send failed')
+    assert level == 'WARNING' and line.startswith(f'{url}: send failed: ')
 
 
 def test_publish_on_a_connection_the_relay_closed_is_refused(caplog):
