@@ -31,7 +31,8 @@ class CardPin:
 
     def __init__(self, pin: str, mark: str | None, record: Path):
         self._pin = pin
-        self._mark = mark
+        # A line break would split its record line; with no mark, only deleting the record retries.
+        self._mark = None if mark is not None and '\n' in mark else mark
         self._record = record
         self._refused: set[bytes] = set()
 
@@ -64,33 +65,48 @@ class CardPin:
             self._refused.add(key_uid)
             self._remember(key_uid)
             raise CardError('wrong PIN; not retrying, to keep the card from blocking')
-        self._forget()
+        self._forget(key_uid)
 
     def _refused_earlier(self, key_uid: bytes) -> bool:
         """Whether an earlier run had this card refuse its PIN, which cannot have changed since."""
-        try:
-            fields = self._record.read_text().strip().split(maxsplit=1)
-        except FileNotFoundError:
+        marks = [mark for uid, mark in self._lines() if uid == key_uid.hex()]
+        if not marks:
             return False
-        if len(fields) != 2:
-            # The old record held a hash of the refused PIN; drop it rather than keep it.
-            log.warning('Keycard: dropped an old %s; the PIN will be tried once', self._record)
-            self._forget()
-            return False
-        uid, mark = fields
-        if uid != key_uid.hex():
-            return False
-        return self._mark is None or mark == self._mark
+        return self._mark is None or marks[-1] == self._mark
 
     def _remember(self, key_uid: bytes) -> None:
         """Nothing derived from the PIN goes in: a refused PIN is often a near miss."""
-        write_private(self._record, f'{key_uid.hex()} {self._mark or "-"}\n')
+        others = [line for line in self._lines() if line[0] != key_uid.hex()]
+        self._write(others + [(key_uid.hex(), self._mark or '-')])
 
-    def _forget(self) -> None:
+    def _forget(self, key_uid: bytes) -> None:
+        lines = self._lines()
+        kept = [line for line in lines if line[0] != key_uid.hex()]
+        if len(kept) == len(lines):
+            return
+        if kept:
+            self._write(kept)
+        else:
+            self._record.unlink(missing_ok=True)
+
+    def _lines(self) -> list[tuple[str, str]]:
+        """The record: key UID in hex and source mark, one line for each card that refused."""
         try:
-            self._record.unlink()
+            # read_text would also end a line at a '\r', which a mark's path can hold.
+            with self._record.open(newline='') as f:
+                text = f.read()
         except FileNotFoundError:
-            pass
+            return []
+        fields = [line.split(maxsplit=1) for line in map(str.strip, text.split('\n')) if line]
+        if not fields or any(len(pair) != 2 for pair in fields):
+            # The old record held a hash of the refused PIN; drop it rather than keep it.
+            log.warning('Keycard: dropped an old %s; the PIN will be tried once', self._record)
+            self._record.unlink(missing_ok=True)
+            return []
+        return [(uid, mark) for uid, mark in fields]
+
+    def _write(self, lines: list[tuple[str, str]]) -> None:
+        write_private(self._record, ''.join(f'{uid} {mark}\n' for uid, mark in lines))
 
 
 def stored_pin_file(config_path: Path) -> Path:
