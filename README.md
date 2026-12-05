@@ -102,7 +102,7 @@ print('public key:', key.get_public_key().xonly().hex())
 
 Check the backup once, right after setup: the public key it prints must be the `User pubkey` the bunker logs at start. NIP-06 wallets also restore a key from words, but only on the NIP-06 path, `m/44'/1237'/0'/0/0`, and the NIP is now marked unrecommended, so the derivation above is the dependable way.
 
-**The bunker's state** holds no key of yours. Lose `signer.key`, `clients` and `secret`, and the bunker makes a new transport key: every client connects again with the new `keycard-nostr-bunker url`.
+**The bunker's state** holds no key of yours. Lose `signer.key`, `clients` and `secret`, and the bunker makes a new bunker key: every client connects again with the new `keycard-nostr-bunker url`.
 
 **A reinstalled client** has a new client key. Give it a fresh URL from `keycard-nostr-bunker url`, and remove the old entry with `clients revoke`.
 
@@ -135,7 +135,7 @@ Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 d
 
 | File | Holds |
 |---|---|
-| `signer.key` | the bunker's transport key |
+| `signer.key` | the bunker key |
 | `secret` | the generated admission secret; `clients revoke` and `rotate_secret` replace it |
 | `clients` | admitted client pubkeys, with when and through which relay they came |
 | `pending` | clients waiting for approval, with the permissions they asked for |
