@@ -1,14 +1,11 @@
 import asyncio
 import json
 import logging
-import time
 from typing import Any, Awaitable, Callable, Protocol
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
-
-from .replay import WINDOW
 
 log = logging.getLogger(__name__)
 
@@ -22,7 +19,7 @@ STOP_GRACE = 5.0
 
 
 class Relay(Protocol):
-    """One relay connection, as the run loop uses it."""
+    """One relay connection, as the pool uses it."""
 
     url: str
 
@@ -30,22 +27,38 @@ class Relay(Protocol):
 
     async def stop(self) -> None: ...
 
-    async def send(self, message: list) -> bool: ...
+    async def publish(self, event: dict[str, Any]) -> bool: ...
 
 
-MessageHandler = Callable[[list, Relay], Awaitable[None]]
-RelayFactory = Callable[[str, str, MessageHandler], Relay]
+OnRequest = Callable[[dict[str, Any], str], Awaitable[None]]
+RelayFactory = Callable[[str, OnRequest], Relay]
 
 
 class RelayConn:
-    def __init__(self, url: str, pubkey_hex: str, handler: MessageHandler):
+    """The connection to one relay: it speaks the relay protocol and passes on request events.
+
+    since gives the oldest created_at worth asking the relay for. on_request gets each
+    request event with this relay's URL, and is awaited before the next message is read.
+    The connection reconnects, and subscribes again, on its own.
+    """
+
+    def __init__(self, url: str, pubkey_hex: str, since: Callable[[], int],
+                 on_request: OnRequest, *,
+                 reconnect_min: float = RECONNECT_MIN, reconnect_max: float = RECONNECT_MAX,
+                 resubscribe_min: float = RESUBSCRIBE_MIN,
+                 resubscribe_max: float = RESUBSCRIBE_MAX):
         self.url = url
         self._pubkey = pubkey_hex
-        self._handler = handler
+        self._since = since
+        self._on_request = on_request
+        self._reconnect_min = reconnect_min
+        self._reconnect_max = reconnect_max
+        self._resubscribe_min = resubscribe_min
+        self._resubscribe_max = resubscribe_max
         self._ws: ClientConnection | None = None
         self._task: asyncio.Task | None = None
         self._resubscribe_task: asyncio.Task | None = None
-        self._resubscribe_delay = RESUBSCRIBE_MIN
+        self._resubscribe_delay = resubscribe_min
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name=f'relay:{self.url}')
@@ -59,7 +72,11 @@ class RelayConn:
                 except asyncio.CancelledError:
                     pass
 
-    async def send(self, message: list) -> bool:
+    async def publish(self, event: dict[str, Any]) -> bool:
+        """Send a reply event; False when it could not be sent."""
+        return await self._send(['EVENT', event])
+
+    async def _send(self, message: list) -> bool:
         ws = self._ws
         if ws is None or ws.state is not State.OPEN:
             log.warning('%s: not connected, dropping message', self.url)
@@ -72,13 +89,13 @@ class RelayConn:
         return True
 
     async def _run(self) -> None:
-        delay = RECONNECT_MIN
+        delay = self._reconnect_min
         while True:
             try:
                 async with connect(self.url) as ws:
                     self._ws = ws
                     log.info('Connected to relay: %s', self.url)
-                    delay = RECONNECT_MIN
+                    delay = self._reconnect_min
                     await self._subscribe()
                     async for raw in ws:
                         await self._dispatch(raw)
@@ -90,13 +107,11 @@ class RelayConn:
                 self._ws = None
             log.info('%s: reconnecting in %.0fs', self.url, delay)
             await asyncio.sleep(delay)
-            delay = min(delay * 2, RECONNECT_MAX)
+            delay = min(delay * 2, self._reconnect_max)
 
     async def _subscribe(self) -> None:
-        # Requests older than the replay window are refused anyway, so do not ask for them.
-        since = int(time.time()) - WINDOW
-        await self.send(['REQ', SUBSCRIPTION_ID,
-                         {'kinds': [24133], '#p': [self._pubkey], 'since': since}])
+        await self._send(['REQ', SUBSCRIPTION_ID,
+                          {'kinds': [24133], '#p': [self._pubkey], 'since': self._since()}])
 
     async def _dispatch(self, raw: str | bytes) -> None:
         try:
@@ -111,21 +126,35 @@ class RelayConn:
             self._closed(str(message[2]) if len(message) > 2 else '')
             return
         if message[0] == 'EOSE' and ours:
-            self._resubscribe_delay = RESUBSCRIBE_MIN
-        try:
-            await self._handler(message, self)
-        except Exception:
-            log.exception('%s: message handler failed', self.url)
+            self._resubscribe_delay = self._resubscribe_min
+        match message:
+            case ['EVENT', _, dict() as event]:
+                try:
+                    await self._on_request(event, self.url)
+                except Exception:
+                    log.exception('%s: message handler failed', self.url)
+            case ['OK', event_id, accepted, *rest]:
+                reason = rest[0] if rest else ''
+                if accepted:
+                    log.debug('Event %s accepted %s', str(event_id)[:8], reason)
+                else:
+                    log.warning('%s rejected reply %s: %s', self.url, str(event_id)[:8], reason)
+            case ['NOTICE', text]:
+                log.info('Relay notice from %s: %s', self.url, text)
+            case ['EOSE', _]:
+                log.debug('EOSE from %s', self.url)
+            case _:
+                log.debug('Ignored relay message: %s', message[0])
 
     def _closed(self, reason: str) -> None:
         """The relay ended our subscription; ask again later on the same connection."""
         if reason.startswith('auth-required:'):
-            delay = RESUBSCRIBE_MAX
+            delay = self._resubscribe_max
             log.warning('%s closed the subscription: %s; NIP-42 AUTH is not supported, '
                         'trying again in %.0fs', self.url, reason, delay)
         else:
             delay = self._resubscribe_delay
-            self._resubscribe_delay = min(delay * 2, RESUBSCRIBE_MAX)
+            self._resubscribe_delay = min(delay * 2, self._resubscribe_max)
             log.warning('%s closed the subscription: %s; subscribing again in %.0fs',
                         self.url, reason, delay)
         if self._resubscribe_task is None or self._resubscribe_task.done():
@@ -157,10 +186,9 @@ class RelayPool:
     request, such as an approval prompt or a card reopen, holds up only its client.
     """
 
-    def __init__(self, urls: list[str], pubkey_hex: str, serve: Serve,
-                 factory: RelayFactory = RelayConn):
+    def __init__(self, urls: list[str], serve: Serve, factory: RelayFactory):
         self._serve = serve
-        self._relays = [factory(url, pubkey_hex, self._on_message) for url in urls]
+        self._relays = [factory(url, self._on_request) for url in urls]
         self._in_flight: set[asyncio.Task] = set()
         self._turns: dict[str, _Turns] = {}
 
@@ -178,48 +206,34 @@ class RelayPool:
         for relay in self._relays:
             await relay.stop()
 
-    async def _on_message(self, message: list, relay: Relay) -> None:
-        match message:
-            case ['EVENT', _, dict() as event]:
-                # A flood waits here, on the relay's read loop, instead of piling up tasks.
-                while len(self._in_flight) >= MAX_IN_FLIGHT:
-                    await asyncio.wait(self._in_flight, return_when=asyncio.FIRST_COMPLETED)
-                task = asyncio.create_task(self._handle(event, relay))
-                self._in_flight.add(task)
-                task.add_done_callback(self._in_flight.discard)
-            case ['OK', event_id, accepted, *rest]:
-                reason = rest[0] if rest else ''
-                if accepted:
-                    log.debug('Event %s accepted %s', str(event_id)[:8], reason)
-                else:
-                    log.warning('%s rejected reply %s: %s', relay.url, str(event_id)[:8], reason)
-            case ['NOTICE', text]:
-                log.info('Relay notice from %s: %s', relay.url, text)
-            case ['EOSE', _]:
-                log.debug('EOSE from %s', relay.url)
-            case _:
-                log.debug('Ignored relay message: %s', message[0])
+    async def _on_request(self, event: dict[str, Any], url: str) -> None:
+        # A flood waits here, on the relay's read loop, instead of piling up tasks.
+        while len(self._in_flight) >= MAX_IN_FLIGHT:
+            await asyncio.wait(self._in_flight, return_when=asyncio.FIRST_COMPLETED)
+        task = asyncio.create_task(self._handle(event, url))
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
 
-    async def _handle(self, event: dict[str, Any], relay: Relay) -> None:
+    async def _handle(self, event: dict[str, Any], url: str) -> None:
         # Unverified here; a forged pubkey only queues behind that client's requests.
         client = str(event.get('pubkey'))
         turns = self._turns.setdefault(client, _Turns())
         turns.waiting += 1
         try:
             async with turns.lock:
-                await self._serve_one(event, relay)
+                await self._serve_one(event, url)
         finally:
             turns.waiting -= 1
             if not turns.waiting:
                 del self._turns[client]
 
-    async def _serve_one(self, event: dict[str, Any], relay: Relay) -> None:
+    async def _serve_one(self, event: dict[str, Any], url: str) -> None:
         try:
-            reply = await asyncio.to_thread(self._serve, event, relay.url)
+            reply = await asyncio.to_thread(self._serve, event, url)
         except Exception:
             log.exception('NIP-46 request handling failed')
             return
         if reply:
             # One relay failing must not keep the reply from the others.
-            await asyncio.gather(*(r.send(['EVENT', reply]) for r in self._relays),
+            await asyncio.gather(*(r.publish(reply) for r in self._relays),
                                  return_exceptions=True)

@@ -20,7 +20,7 @@ from .configure import SetupCancelled, setup, write_template
 from .nip46 import Bunker
 from .perms import Permissions
 from .pin import CardPin, service_pin_problem
-from .relay import RelayConn, RelayFactory, RelayPool
+from .relay import OnRequest, Relay, RelayConn, RelayFactory, RelayPool
 from .signer import Signer, SoftwareSigner
 from .replay import ReplayWindow
 from .state import StateDir
@@ -263,7 +263,8 @@ def open_card(cfg: Config, config_path: Path) -> KeycardSigner:
 
 
 async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
-              relay_factory: RelayFactory = RelayConn, stop: asyncio.Event | None = None) -> None:
+              relay_factory: RelayFactory | None = None,
+              stop: asyncio.Event | None = None) -> None:
     """Serve requests until stop is set; without a stop event, until SIGINT or SIGTERM."""
     approver: Approver | None = None
     if cfg.connection.approve_clients:
@@ -283,8 +284,13 @@ async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
     if approver is None and waiting:
         log.warning('Clients waiting for approval: %d; with approve_clients off they need a '
                     'current URL, or keycard-nostr-bunker clients approve <pubkey>', waiting)
-    bunker = Bunker(transport, user, cfg.signing, admission, ReplayWindow(state(cfg).seen))
-    pool = RelayPool(cfg.relay.urls, transport.pubkey.hex(), bunker.handle, relay_factory)
+    replay = ReplayWindow(state(cfg).seen)
+    bunker = Bunker(transport, user, cfg.signing, admission, replay)
+
+    def connect_relay(url: str, on_request: OnRequest) -> Relay:
+        return RelayConn(url, transport.pubkey.hex(), replay.since, on_request)
+
+    pool = RelayPool(cfg.relay.urls, bunker.handle, relay_factory or connect_relay)
     if stop is None:
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()

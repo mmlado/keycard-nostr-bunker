@@ -1,36 +1,23 @@
 """The run loop with in-memory relays: approver choice and secret rotation."""
 
 import asyncio
+import functools
+import itertools
 import logging
 import threading
+
+from relays import FakeRelay, StandInRelay
 
 from keycard_nostr_bunker import cli, envelope
 from keycard_nostr_bunker.cli import TerminalApprover, open_admission, run
 from keycard_nostr_bunker.config import Config
 from keycard_nostr_bunker.perms import Permissions
+from keycard_nostr_bunker.relay import RelayConn
+from keycard_nostr_bunker.replay import ReplayWindow
 from keycard_nostr_bunker.signer import SoftwareSigner
 
 USER = SoftwareSigner((3).to_bytes(32, 'big'))
 CLIENT = SoftwareSigner((2).to_bytes(32, 'big'))
-
-
-class FakeRelay:
-    def __init__(self, url, pubkey, handler, fail=False):
-        self.url, self.handler, self.fail = url, handler, fail
-        self.sent = []
-        self.started = self.stopped = False
-
-    def start(self):
-        self.started = True
-
-    async def stop(self):
-        self.stopped = True
-
-    async def send(self, message):
-        if self.fail:
-            raise ConnectionError('relay gone')
-        self.sent.append(message)
-        return True
 
 
 class Stdin:
@@ -67,20 +54,17 @@ def request(transport, method, params):
                          transport.pubkey.hex(), CLIENT.ecdh(transport.pubkey))
 
 
-def answer(transport, sent):
-    [message] = sent
-    assert message[0] == 'EVENT' and envelope.verify(message[1]) == transport.pubkey.hex()
-    return envelope.unseal(message[1], CLIENT.ecdh(transport.pubkey))
+def answer(transport, published):
+    [event] = published
+    assert envelope.verify(event) == transport.pubkey.hex()
+    return envelope.unseal(event, CLIENT.ecdh(transport.pubkey))
 
 
 def serve(cfg, events, failing=()):
     """Run the bunker, hand each event to the first relay, and stop."""
     transport = SoftwareSigner.load_or_generate(cfg.signer.key_file)
     relays = []
-
-    def factory(url, pubkey, handler):
-        relays.append(FakeRelay(url, pubkey, handler, fail=url in failing))
-        return relays[-1]
+    factory = FakeRelay.factory(relays, failing)
 
     async def main():
         stop = asyncio.Event()
@@ -88,7 +72,7 @@ def serve(cfg, events, failing=()):
         while len(relays) < len(cfg.relay.urls):
             await asyncio.sleep(0)
         for make in events:
-            await relays[0].handler(['EVENT', 'nip46', make(transport)], relays[0])
+            await relays[0].on_request(make(transport), relays[0].url)
         stop.set()
         await task
 
@@ -97,12 +81,41 @@ def serve(cfg, events, failing=()):
     return transport, relays
 
 
+def test_each_relay_is_asked_for_request_events_to_the_bunker_key_since_the_replay_window(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+    since = itertools.count(1000)
+    monkeypatch.setattr(ReplayWindow, 'since', lambda self: next(since))
+    monkeypatch.setattr(cli, 'RelayConn', functools.partial(RelayConn, reconnect_min=0.02))
+    cfg = config(tmp_path)
+    transport = SoftwareSigner.load_or_generate(cfg.signer.key_file)
+
+    async def main():
+        async with StandInRelay() as relay:
+            cfg.relay.urls = [relay.url]
+            stop = asyncio.Event()
+            task = asyncio.create_task(run(cfg, transport, USER, stop=stop))
+            try:
+                first = await relay.next_message()
+                await relay.close()
+                second = await relay.next_message()
+            finally:
+                stop.set()
+                await asyncio.wait_for(task, 5)
+            return first, second
+
+    first, second = asyncio.run(main())
+    wanted = {'kinds': [24133], '#p': [transport.pubkey.hex()]}
+    assert first == ['REQ', 'nip46', {**wanted, 'since': 1000}]
+    assert second == ['REQ', 'nip46', {**wanted, 'since': 1001}]
+
+
 def test_without_a_terminal_new_clients_wait(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
     cfg = config(tmp_path, approve_clients=True)
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])])
-    assert answer(transport, b.sent)['error'] == 'pending approval'
+    assert answer(transport, b.published)['error'] == 'pending approval'
     assert [r.pubkey for r in open_admission(cfg).pending()] == [CLIENT.pubkey.hex()]
 
 
@@ -117,7 +130,7 @@ def test_with_approval_turned_off_a_waiting_client_needs_a_current_url(tmp_path,
     caplog.clear()
     transport, (a, b) = serve(cfg, connect)
     assert 'Clients waiting for approval: 1' in caplog.text
-    assert answer(transport, b.sent)['error'] == 'invalid secret'
+    assert answer(transport, b.published)['error'] == 'invalid secret'
     assert not open_admission(cfg).admitted(CLIENT.pubkey.hex())
 
 
@@ -130,7 +143,7 @@ def test_in_a_terminal_the_prompt_decides(tmp_path, monkeypatch):
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(
         cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret, 'sign_event:1'])])
-    assert answer(transport, b.sent)['result'] == 'ack'
+    assert answer(transport, b.published)['result'] == 'ack'
     assert asked == ['sign_event:1']
 
 
@@ -140,7 +153,7 @@ def test_rotate_secret_rotates_and_announces(tmp_path, monkeypatch, caplog):
     cfg = config(tmp_path, rotate_secret=True)
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])])
-    assert answer(transport, b.sent)['result'] == 'ack'
+    assert answer(transport, b.published)['result'] == 'ack'
     assert open_admission(cfg).secret != secret
     assert 'Secret rotated' in caplog.text
 
@@ -177,6 +190,6 @@ def test_rotation_is_announced_through_the_prompt(tmp_path, monkeypatch):
     cfg = config(tmp_path, approve_clients=True, rotate_secret=True)
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])])
-    assert answer(transport, b.sent)['result'] == 'ack'
+    assert answer(transport, b.published)['result'] == 'ack'
     [text] = said
     assert open_admission(cfg).secret in text and text.strip().startswith('bunker://')
