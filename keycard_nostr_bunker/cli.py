@@ -257,7 +257,7 @@ def open_card(cfg: Config, config_path: Path) -> KeycardSigner:
     signer.start()
     if signer.refused:
         log.error('Keycard: refused: %s', signer.refused)
-    elif not signer.present:
+    elif not signer.present and not signer.held_elsewhere:
         log.warning('Keycard: not present, waiting for it')
     return signer
 
@@ -452,7 +452,7 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
     try:
         log.info('User pubkey: %s', user.pubkey.hex())
     except Exception:
-        log.info('User pubkey: unknown until the Keycard is inserted')
+        log.info('User pubkey: unknown until the bunker opens the Keycard')
     log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
              else f'allowed_kinds {cfg.signing.allowed_kinds}')
 

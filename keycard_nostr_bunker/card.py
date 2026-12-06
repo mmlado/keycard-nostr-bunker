@@ -11,11 +11,13 @@ dropped too, and the card is opened again once pcscd is back.
 
 import logging
 import threading
+import time
 from typing import Callable, TypeVar
 
 from keycard import KeyCard, constants
 from keycard.constants import DerivationOption, SigningAlgorithm
-from keycard.exceptions import KeyCardError, UntrustedCardError
+from keycard.exceptions import CardInUseError, KeyCardError, PINBlockedError, UntrustedCardError
+from keycard.transport import Transport
 from smartcard.Exceptions import SmartcardException
 from smartcard.pcsc.PCSCExceptions import BaseSCardException
 from smartcard.System import readers as pcsc_readers
@@ -36,7 +38,9 @@ MIN_APPLET_VERSION = (4, 0)
 WAIT_MS = 1000
 RETRY_MIN = 1.0
 RETRY_MAX = 30.0
+IN_USE_RETRY = 2.0
 UNEXPECTED = "unexpected error; see the bunker's log"
+IN_USE = 'Keycard in use by another program'
 
 
 def _logged(e: Exception) -> str:
@@ -58,7 +62,7 @@ class CardNotPresent(CardError, SignerUnavailable):
 
 
 def _new_card(ca_public_keys: list[bytes]) -> KeyCard:
-    return KeyCard(ca_public_keys=ca_public_keys)
+    return KeyCard(transport=Transport(exclusive=True), ca_public_keys=ca_public_keys)
 
 
 def list_readers() -> list[str]:
@@ -93,6 +97,7 @@ class KeycardSigner:
         self._lock = threading.RLock()
         self._session: _Session | None = None
         self._failed: set[str] = set()
+        self._held: dict[str, float] = {}
         self.refused: str | None = None
         self._pubkey: bytes | None = None
         self._key_uid: bytes | None = None
@@ -101,12 +106,16 @@ class KeycardSigner:
     @property
     def pubkey(self) -> bytes:
         if self._pubkey is None:
-            raise CardNotPresent('Keycard not present')
+            raise CardNotPresent(IN_USE if self.held_elsewhere else 'Keycard not present')
         return self._pubkey
 
     @property
     def present(self) -> bool:
         return self._session is not None
+
+    @property
+    def held_elsewhere(self) -> bool:
+        return self._session is None and bool(self._held)
 
     @property
     def version(self) -> tuple[int, int]:
@@ -148,15 +157,24 @@ class KeycardSigner:
                 return
             try:
                 self._open(reader)
+            except CardInUseError:
+                self._note_in_use(reader)
+                return
             except SmartcardException as e:
                 log.debug('Keycard: no card in %s: %s', reader, e)
+                if reader in self._held:
+                    # pcscd still reports a card there, so a failed try does not end the wait.
+                    self._held[reader] = time.monotonic() + IN_USE_RETRY
+                    return
             except Exception as e:
                 self._failed.add(reader)
                 self.refused = _refusal(reader, e)
+            self._held.pop(reader, None)
 
     def detach(self, reader: str) -> None:
         with self._lock:
             self._failed.discard(reader)
+            self._held.pop(reader, None)
             self.refused = None
             if self._session is not None and self._session.reader == reader:
                 log.warning('Keycard: card removed from %s', reader)
@@ -188,14 +206,34 @@ class KeycardSigner:
                 for reader in now - present:
                     self.attach(reader)
                 present = now
+                self._retry_held(present)
         finally:
             presence.close()
+
+    def _note_in_use(self, reader: str) -> None:
+        if reader in self._held:
+            log.debug('Keycard: the card in %s is still in use by another program', reader)
+        else:
+            log.warning('Keycard: the card in %s is in use by another program; '
+                        'opening it once it is free', reader)
+        self._held[reader] = time.monotonic() + IN_USE_RETRY
+
+    def _retry_held(self, present: set[str]) -> None:
+        # Another program letting go of a card does not change which readers hold one.
+        with self._lock:
+            if self._session is not None:
+                return
+            due = [reader for reader, at in self._held.items()
+                   if reader in present and at <= time.monotonic()]
+            for reader in due:
+                self.attach(reader)
 
     def _pcscd_lost(self) -> None:
         """Its card handles died with it; the cards are opened again when it is back."""
         with self._lock:
             self._drop()
             self._failed.clear()
+            self._held.clear()
             self.refused = None
 
     def sign(self, digest: bytes) -> bytes:
@@ -253,8 +291,8 @@ class KeycardSigner:
                                 'or its CA in keycard.ca_public_keys') from e
             try:
                 return card.verify_pin(pin)
-            except RuntimeError as e:
-                # keycard raises it for a blocked PIN, which says nothing about this PIN.
+            except PINBlockedError as e:
+                # Blocked says nothing about this PIN, so it is not recorded as wrong.
                 raise CardError(f'PIN not verified: {e}') from e
 
         self._pin.unlock(key_uid, info.pin_retries, verify)
@@ -285,6 +323,8 @@ class KeycardSigner:
         if self._session is None:
             if self.refused:
                 raise CardNotPresent(f'Keycard refused: {self.refused}')
+            if self._held:
+                raise CardNotPresent(IN_USE)
             raise CardNotPresent('Keycard not present')
         return self._session
 
@@ -302,6 +342,9 @@ class KeycardSigner:
         self._drop()
         try:
             self._open(reader)
+        except CardInUseError as e:
+            self._note_in_use(reader)
+            raise CardNotPresent(IN_USE) from e
         except SmartcardException as e:
             log.warning('Keycard: reopening %s failed: %s', reader, e)
             raise CardNotPresent('Keycard not present') from e

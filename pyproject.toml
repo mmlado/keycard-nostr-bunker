@@ -29,8 +29,8 @@ classifiers = [
 ]
 dependencies = [
     "cryptography>=42",
-    "keycard>=0.4.0",
-    "pyscard>=2.0",
+    "keycard>=0.6.0",
+    "pyscard>=2.0.8",
     "websockets>=13",
 ]
 

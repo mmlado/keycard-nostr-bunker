@@ -332,3 +332,28 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
     tried = []
     signers[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
     assert tried == ['123456']
+
+
+@pytest.mark.parametrize('refused,present,held,logged', [
+    ('wrong PIN', False, False, 'Keycard: refused: wrong PIN'),
+    (None, False, False, 'Keycard: not present, waiting for it'),
+    (None, False, True, None),
+    (None, True, False, None),
+], ids=['refused', 'not-present', 'held-elsewhere', 'present'])
+def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
+                                                  refused, present, held, logged):
+    c = config(tmp_path, '[keycard]\npin = "123456"\n')
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+
+    class Signer:
+        def __init__(self, cfg, pin, state):
+            self.refused, self.present, self.held_elsewhere = refused, present, held
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(cli, 'KeycardSigner', Signer)
+    path = cli.Path(c[1])
+    cli.open_card(cli.load_config(path), path)
+    assert [m for m in caplog.messages if m.startswith('Keycard:')] == ([logged] if logged else [])
