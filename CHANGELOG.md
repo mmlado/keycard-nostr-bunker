@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A blocked PIN is refused as blocked, with the PUK as the way out, instead of being recorded as a wrong PIN (#17)
 - A PIN that is not six digits, 0 to 9, is refused at start with its source named in the log, and is no longer sent to the card. An empty `pin` credential and Enter at the prompt count as no PIN, and setup no longer accepts digits of other scripts (#22)
 - `pin.rejected` remembers every card that refused the PIN, one line each; before, a second card's refusal or verified PIN forgot the first card, which was then sent the same PIN again (#24)
+- A reply carries text outside ASCII as UTF-8 instead of escapes, so `sign_event` takes two to three times as much of it before the NIP-44 size limit, and `nip44_decrypt` and `nip04_decrypt` return any plaintext their request can carry; a lone surrogate, which UTF-8 cannot carry, stays escaped. A `sign_event` whose reply would not fit is refused before the card signs (#26)
 
 ## [0.1.0] - 2026-10-22
 

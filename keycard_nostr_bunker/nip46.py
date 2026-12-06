@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 from . import envelope, nip01, nip04, nip44
 from .admission import Admission, AdmissionError
@@ -68,9 +68,12 @@ class Bunker:
         params = params if isinstance(params, list) else []
         log.debug('NIP-46 %s from %s...', method, client[:8])
 
+        def fits(result: str) -> bool:
+            return legacy or envelope.fits({'id': request_id, 'result': result, 'error': None})
+
         error = None
         try:
-            result = self._dispatch(method, params, client, source)
+            result = self._dispatch(method, params, client, source, fits)
         except (RequestError, AdmissionError, SignerUnavailable) as e:
             result, error = '', str(e)
         except Exception as e:
@@ -89,7 +92,8 @@ class Bunker:
         log.info('NIP-46 %s -> %s', _label(method, params), error or 'ok')
         return reply
 
-    def _dispatch(self, method: str, params: list, client: str, source: str) -> str:
+    def _dispatch(self, method: str, params: list, client: str, source: str,
+                  fits: Callable[[str], bool]) -> str:
         if method == 'connect':
             secret = str(params[1]) if len(params) > 1 and params[1] is not None else ''
             requested = params[2] if len(params) > 2 else None
@@ -98,7 +102,7 @@ class Bunker:
             log.info('NIP-46 %s from unauthorized %s', method, client)
             raise AdmissionError('unauthorized')
         if method == 'sign_event':
-            return self._sign_event(params)
+            return self._sign_event(params, fits)
         match method:
             case 'get_public_key':
                 return self.user.pubkey.hex()
@@ -115,13 +119,17 @@ class Bunker:
             case _:
                 raise RequestError(f'unsupported method: {method}')
 
-    def _sign_event(self, params: list) -> str:
+    def _sign_event(self, params: list, fits: Callable[[str], bool]) -> str:
         unsigned = _unsigned(params)
         kind = int(unsigned['kind'])
         if not self._approved(kind):
             raise RequestError(f'kind {kind} is not in signing.allowed_kinds')
-        signed = nip01.finalize_event(unsigned, self.user.pubkey.hex(), self.user.sign)
-        return json.dumps(signed, separators=(',', ':'), ensure_ascii=False)
+        # A signature is 64 bytes whatever it signs, so the reply's size is known before signing.
+        event = nip01.finalize_event(unsigned, self.user.pubkey.hex(), lambda digest: bytes(64))
+        if not fits(_event_json(event)):
+            raise RequestError('sign_event failed: reply exceeds the NIP-44 size limit')
+        event['sig'] = self.user.sign(bytes.fromhex(event['id'])).hex()
+        return _event_json(event)
 
     def _approved(self, kind: int) -> bool:
         return self.signing.policy == 'all' or kind in self.signing.allowed_kinds
@@ -151,6 +159,10 @@ class Bunker:
 
 def _hex(value: Any, length: int) -> bool:
     return isinstance(value, str) and len(value) == length and _HEX.fullmatch(value) is not None
+
+
+def _event_json(event: dict[str, Any]) -> str:
+    return json.dumps(event, separators=(',', ':'), ensure_ascii=False)
 
 
 def _unsigned(params: list) -> dict[str, Any]:
