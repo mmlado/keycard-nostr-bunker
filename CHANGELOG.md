@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The bunker opens the card in exclusive mode, so no other program can use the card while the bunker has it open. While another program holds the card, the log says so, clients get `Keycard in use by another program`, and the bunker opens the card once it is free (#42)
+- keycard 0.6.0 or later is required, and with it pyscard 2.0.8 or later
 - After a refused PIN, the bunker tries again once the config or the `pin` file next to it changes. A PIN from `KEYCARD_NOSTR_BUNKER_PIN` is tried again only after `pin.rejected` is deleted, and a typed PIN is always tried (#17)
 
 ### Fixed

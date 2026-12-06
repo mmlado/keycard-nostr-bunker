@@ -3,11 +3,13 @@
 import logging
 import queue
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
+from keycard import constants
 from keycard.constants import DerivationOption, SigningAlgorithm
-from keycard.exceptions import APDUError, UntrustedCardError
+from keycard.exceptions import APDUError, CardInUseError, PINBlockedError, UntrustedCardError
 from smartcard.Exceptions import CardConnectionException, NoCardException
 
 from keycard_nostr_bunker import card as card_module
@@ -33,6 +35,8 @@ class FakeTransport:
     def connect(self, index=0):
         if self.card.empty:
             raise NoCardException('no card', hresult=0)
+        if self.card.held:
+            raise CardInUseError('Another program holds the card')
         self.connected = index
 
     def disconnect(self):
@@ -41,9 +45,11 @@ class FakeTransport:
 
 class FakeCard:
     def __init__(self, version, cas, pin='123456', key_loaded=True, seckey=SECKEY, empty=False,
-                 key_uid=KEY_UID, pin_retries=3, blocked=False, raises=None, fail_next=None):
+                 key_uid=KEY_UID, pin_retries=3, blocked=False, raises=None, fail_next=None,
+                 held=False):
         self.cas = cas
         self.empty = empty
+        self.held = held
         self.transport = FakeTransport(self)
         self.version = version
         self.pin = pin
@@ -74,7 +80,7 @@ class FakeCard:
     def verify_pin(self, pin):
         self.calls.append(('verify_pin', pin))
         if self.blocked:
-            raise RuntimeError('PIN is blocked')
+            raise PINBlockedError()
         self.pin_verified = pin == self.pin
         return self.pin_verified
 
@@ -129,10 +135,11 @@ class FakePresence:
     def close(self):
         self.closed = True
 
-    def feed(self, event):
-        handled = threading.Event()
-        self.events.put((event, handled))
-        assert handled.wait(5), 'the watcher did not handle the event'
+    def feed(self, *events):
+        handled = [threading.Event() for _ in events]
+        for event, done in zip(events, handled):
+            self.events.put((event, done))
+        assert handled[-1].wait(5), 'the watcher did not handle the event'
 
 
 @pytest.fixture
@@ -141,6 +148,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(card_module, 'WAIT_MS', 20)
     monkeypatch.setattr(card_module, 'RETRY_MIN', 0.01)
     monkeypatch.setattr(card_module, 'RETRY_MAX', 0.02)
+    monkeypatch.setattr(card_module, 'IN_USE_RETRY', 0.01)
     cards, presences, signers = [], [], []
     state = {'readers': [READER], 'card_kwargs': {}}
     config_file = tmp_path / 'config.toml'
@@ -329,14 +337,17 @@ def test_session_reopened_after_a_transmit_error(rig):
     assert len(rig.cards) == 3
 
 
-def test_reopen_fails_when_the_card_is_gone(rig):
+def test_reopen_fails_when_the_card_is_gone(rig, caplog):
     signer = rig.make()
+    rig.presences[-1].feed({READER})
     rig.cards[0].fail_next = CardConnectionException('removed')
     rig.state['card_kwargs'] = {'empty': True}
     with pytest.raises(CardNotPresent) as raised:
         signer.sign(bytes(32))
     assert str(raised.value) == 'Keycard not present'
     assert not signer.present and signer.refused is None
+    assert not signer.held_elsewhere and in_use_warnings(caplog) == []
+    assert refusal_of_a_request(signer) == 'Keycard not present'
 
 
 def test_second_card_ignored_while_one_is_attached(rig):
@@ -416,7 +427,7 @@ def test_a_reader_error_during_verify_pin_is_not_a_refusal(rig, monkeypatch):
     assert not (rig.path / 'pin.rejected').exists()
 
 
-def test_a_runtime_error_from_verify_pin_is_refused_as_not_verified(rig):
+def test_a_pin_blocked_at_verify_is_refused_as_not_verified(rig):
     rig.state['card_kwargs'] = {'blocked': True}
     signer = rig.make()
     assert not signer.present and signer.refused == 'PIN not verified: PIN is blocked'
@@ -582,8 +593,154 @@ def test_an_untrusted_card_is_refused_with_its_own_message(rig, caplog, reopen):
     assert not (rig.path / 'pin.rejected').exists()
 
 
+def test_new_card_connects_exclusively():
+    card = card_module._new_card([constants.OFFICIAL_CA_PUBLIC_KEY])
+    assert card.transport.exclusive is True and card.transport.connection is None
+
+
+IN_USE = 'Keycard in use by another program'
+IN_USE_LOGGED = (f'Keycard: the card in {READER} is in use by another program; '
+                 'opening it once it is free')
+
+
+def in_use_warnings(caplog):
+    return [r for r in caplog.records
+            if r.levelno == logging.WARNING and 'in use by another program' in r.getMessage()]
+
+
+def wait_for(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, 'timed out'
+        time.sleep(0.005)
+
+
+def test_a_card_held_at_start_is_opened_once_free(rig, caplog):
+    rig.state['card_kwargs'] = {'held': True}
+    signer = rig.make()
+    assert not signer.present and signer.held_elsewhere and signer.refused is None
+    assert [r.getMessage() for r in in_use_warnings(caplog)] == [IN_USE_LOGGED]
+    assert refusal_of_a_request(signer) == IN_USE
+    with pytest.raises(CardNotPresent, match=IN_USE):
+        signer.pubkey
+    rig.presences[-1].feed({READER})
+    wait_for(lambda: len(rig.cards) >= 4)
+    assert not signer.present and len(in_use_warnings(caplog)) == 1
+    rig.state['card_kwargs'] = {}
+    wait_for(lambda: signer.present)
+    assert not signer.held_elsewhere
+    assert verify_calls(rig.cards[-1]) == [('verify_pin', '123456')]
+    digest = bytes(range(32))
+    assert schnorr.verify(signer.pubkey, digest, signer.sign(digest))
+
+
+def test_a_card_that_arrives_held_is_opened_once_free(rig, caplog):
+    rig.state['card_kwargs'] = {'empty': True}
+    signer = rig.make()
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
+    assert not signer.present and refusal_of_a_request(signer) == 'Keycard not present'
+    assert in_use_warnings(caplog) == []
+    pcscd.feed(set())
+    rig.state['card_kwargs'] = {'held': True}
+    pcscd.feed({READER})
+    assert [r.getMessage() for r in in_use_warnings(caplog)] == [IN_USE_LOGGED]
+    assert refusal_of_a_request(signer) == IN_USE
+    rig.state['card_kwargs'] = {}
+    wait_for(lambda: signer.present)
+    assert len(in_use_warnings(caplog)) == 1
+
+
+def test_a_card_held_on_a_reopen_is_opened_once_free(rig, caplog):
+    signer = rig.make()
+    rig.presences[-1].feed({READER})
+    rig.state['card_kwargs'] = {'held': True}
+    rig.cards[0].fail_next = CardConnectionException('card was reset')
+    assert refusal_of_a_request(signer) == IN_USE
+    assert not signer.present and signer.refused is None
+    assert rig.cards[0].transport.connected is None
+    assert [r.getMessage() for r in in_use_warnings(caplog)] == [IN_USE_LOGGED]
+    rig.state['card_kwargs'] = {}
+    wait_for(lambda: signer.present)
+    digest = bytes(range(32))
+    assert schnorr.verify(signer.pubkey, digest, signer.sign(digest))
+    assert len(in_use_warnings(caplog)) == 1
+
+
+def test_a_held_card_taken_out_is_no_longer_waited_for(rig):
+    rig.state['card_kwargs'] = {'held': True}
+    signer = rig.make()
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
+    assert refusal_of_a_request(signer) == IN_USE
+    pcscd.feed(set())
+    assert refusal_of_a_request(signer) == 'Keycard not present'
+    attempts = len(rig.cards)
+    time.sleep(0.1)
+    assert len(rig.cards) == attempts
+
+
+def test_lost_pcscd_ends_the_wait_for_a_held_card(rig):
+    rig.state['card_kwargs'] = {'held': True}
+    signer = rig.make()
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
+    assert refusal_of_a_request(signer) == IN_USE
+    pcscd.feed(PcscLost('RPC transport error.'), set())
+    assert refusal_of_a_request(signer) == 'Keycard not present'
+
+
+def test_a_held_card_is_tried_again_only_after_the_interval(rig, monkeypatch):
+    monkeypatch.setattr(card_module, 'IN_USE_RETRY', 0.5)
+    rig.state['card_kwargs'] = {'held': True}
+    rig.make()
+    rig.presences[-1].feed({READER})
+    attempts = len(rig.cards)
+    time.sleep(0.2)
+    assert len(rig.cards) == attempts
+    wait_for(lambda: len(rig.cards) > attempts)
+
+
+def test_a_failed_try_of_a_held_card_keeps_the_wait(rig):
+    rig.state['card_kwargs'] = {'held': True}
+    signer = rig.make()
+    rig.presences[-1].feed({READER})
+    # pcscd still reports the card while one try fails with an ordinary card error.
+    rig.state['card_kwargs'] = {'empty': True}
+    wait_for(lambda: any(card.empty for card in rig.cards))
+    assert refusal_of_a_request(signer) == IN_USE and signer.held_elsewhere
+    rig.state['card_kwargs'] = {}
+    wait_for(lambda: signer.present)
+
+
+def test_a_held_card_waits_while_another_card_is_open(rig, caplog, monkeypatch):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker.card')
+    other = 'Other Reader 01 00'
+    rig.state['readers'] = [other, READER]
+    held = {other}
+    connect = FakeTransport.connect
+
+    def held_connect(transport, index=0):
+        if rig.state['readers'][index] in held:
+            raise CardInUseError('Another program holds the card')
+        connect(transport, index)
+
+    monkeypatch.setattr(FakeTransport, 'connect', held_connect)
+    signer = rig.make()
+    pcscd = rig.presences[-1]
+    pcscd.feed({other, READER})
+    assert signer.present and rig.cards[-1].transport.connected == 1
+    assert not signer.held_elsewhere
+    time.sleep(0.1)
+    assert caplog.text.count('already using') == 1
+    pcscd.feed({other})
+    assert not signer.present and refusal_of_a_request(signer) == IN_USE
+    held.clear()
+    wait_for(lambda: signer.present)
+    assert rig.cards[-1].transport.connected == 0
+
+
 def test_trusted_cas(rig):
-    from keycard import constants
     dev = '0317830be73e60535a18b9ebac1795d5247ad66073c943ece13fd05cd2ae7a3388'
     rig.make(trust_test_ca=True, ca_public_keys=[dev])
     assert rig.cards[0].cas == [constants.OFFICIAL_CA_PUBLIC_KEY, constants.TEST_CA_PUBLIC_KEY,
