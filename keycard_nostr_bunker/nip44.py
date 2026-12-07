@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
 SALT = b'nip44-v2'
 VERSION = 2
+MAX_PLAINTEXT = 65535
 
 
 def conversation_key(shared_x: bytes) -> bytes:
@@ -45,7 +46,7 @@ def padded_len(unpadded: int) -> int:
 
 def _pad(plaintext: bytes) -> bytes:
     length = len(plaintext)
-    if not 1 <= length <= 65535:
+    if not 1 <= length <= MAX_PLAINTEXT:
         raise ValueError('plaintext length out of range')
     return length.to_bytes(2, 'big') + plaintext + bytes(padded_len(length) - length)
 

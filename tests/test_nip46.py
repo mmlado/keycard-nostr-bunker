@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import time
 
 import pytest
@@ -229,13 +230,121 @@ def test_non_object_body_ignored():
     assert call('ping', [], b)['result'] == 'pong'
 
 
-def test_oversized_reply_becomes_an_error():
-    # The reply escapes non-ASCII and outgrows a request sent unescaped.
-    unsigned = {'kind': 1, 'content': 'é' * 12000, 'created_at': 1700000000}
-    body = json.dumps({'id': 'big', 'method': 'sign_event', 'params': [unsigned]},
-                      ensure_ascii=False)
-    r = decrypt_reply(bunker().handle(raw_event(body)))
-    assert r['result'] == '' and 'size limit' in r['error']
+def test_a_reply_over_the_size_limit_becomes_an_error():
+    # Base64 of a ciphertext is a third longer than the text, so this reply outgrows its request.
+    r = call('nip44_encrypt', [THIRD_PARTY.pubkey.hex(), 'x' * 50000])
+    assert r['result'] == ''
+    assert r['error'] == 'nip44_encrypt failed: reply exceeds the NIP-44 size limit'
+
+
+CJK = '漢'
+EMOJI = '\U0001f600'
+TOO_BIG = 'sign_event failed: reply exceeds the NIP-44 size limit'
+
+
+class SignCounter(SoftwareSigner):
+    """The user key, counting the digests it signs."""
+
+    def __init__(self):
+        super().__init__((3).to_bytes(32, 'big'))
+        self.signed = 0
+
+    def sign(self, digest):
+        self.signed += 1
+        return super().sign(digest)
+
+
+def utf8_request(body):
+    """A request as clients send it, built without the bunker's own envelope."""
+    text = json.dumps(body, ensure_ascii=False)
+    return raw_event(re.sub('[\ud800-\udfff]', lambda m: f'\\u{ord(m.group()):04x}', text))
+
+
+def sign_request(content):
+    return {'id': 'big', 'method': 'sign_event',
+            'params': [{'kind': 1, 'content': content, 'created_at': 1700000000}]}
+
+
+def reply_text(reply):
+    return nip44.decrypt(reply['content'], nip44.conversation_key(shared_with_bunker()))
+
+
+@pytest.mark.parametrize('content', [CJK * 20000, EMOJI * 15000], ids=['cjk', 'emoji'])
+def test_sign_event_carries_non_ascii_content_as_utf8(content):
+    r = decrypt_reply(bunker().handle(utf8_request(sign_request(content))))
+    assert r['error'] is None
+    signed = json.loads(r['result'])
+    assert signed['content'] == content
+    assert nip01.event_id(signed['pubkey'], signed['created_at'], signed['kind'], signed['tags'],
+                          signed['content']).hex() == signed['id']
+    assert schnorr.verify(USER.pubkey, bytes.fromhex(signed['id']), bytes.fromhex(signed['sig']))
+
+
+@pytest.mark.parametrize('method', ['nip44_decrypt', 'nip04_decrypt'])
+def test_a_decrypted_text_of_13000_cjk_characters_is_returned(method):
+    text = CJK * 13000
+    shared = THIRD_PARTY.ecdh(USER.pubkey)
+    ciphertext = (nip44.encrypt(text, nip44.conversation_key(shared)) if method == 'nip44_decrypt'
+                  else nip04.encrypt(text, shared))
+    r = call(method, [THIRD_PARTY.pubkey.hex(), ciphertext])
+    assert r['error'] is None and r['result'] == text
+
+
+def reply_size(content, request_id):
+    """Bytes of the reply to a sign_event of content, counted without envelope.dumps."""
+    event = nip01.finalize_event({'kind': 1, 'content': content, 'created_at': 1700000000},
+                                 USER.pubkey.hex(), USER.sign)
+    result = json.dumps(event, separators=(',', ':'), ensure_ascii=False)
+    body = json.dumps({'id': request_id, 'result': result, 'error': None}, ensure_ascii=False)
+    surrogates = sum(1 for ch in request_id if '\ud800' <= ch <= '\udfff')
+    # A lone surrogate goes out as a 6-byte escape, where surrogatepass counts 3.
+    return len(body.encode('utf-8', 'surrogatepass')) + 3 * surrogates
+
+
+@pytest.mark.parametrize('unit,request_id', [
+    ('a', 'big'), (CJK, 'big'), (EMOJI, 'big'), ('"', 'big'), ('a', '\ud800' * 100)],
+    ids=['ascii', 'cjk', 'emoji', 'quote', 'surrogate-id'])
+def test_sign_event_is_refused_before_signing_when_its_reply_cannot_fit(unit, request_id):
+    def size(content):
+        return reply_size(content, request_id)
+
+    units = (65535 - size('')) // (size(unit) - size(''))
+    largest = unit * units + 'a' * (65535 - size(unit * units))
+    assert size(largest) == 65535
+    user = SignCounter()
+    for content, error in ((largest, None), (largest + 'a', TOO_BIG), (largest + unit, TOO_BIG)):
+        request = dict(sign_request(content), id=request_id)
+        r = decrypt_reply(bunker(user=user).handle(utf8_request(request)))
+        assert r['id'] == request_id and r['error'] == error
+    assert user.signed == 1
+
+
+def test_nip04_transport_has_no_size_limit():
+    user = SignCounter()
+    content = CJK * 30000
+    r = call('sign_event', [{'kind': 1, 'content': content, 'created_at': 1700000000}],
+             bunker(user=user), legacy=True)
+    assert r['error'] is None and json.loads(r['result'])['content'] == content
+    assert user.signed == 1
+
+
+def test_a_lone_surrogate_in_the_id_is_answered(caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker.nip46')
+    reply = bunker().handle(raw_event('{"id": "\\ud800", "method": "ping", "params": []}'))
+    assert json.loads(reply_text(reply)) == {'id': '\ud800', 'result': 'pong', 'error': None}
+    assert not [m for m in caplog.messages if 'size limit' in m or 'cannot encrypt' in m]
+
+
+def test_a_lone_surrogate_in_the_method_is_answered():
+    reply = bunker().handle(raw_event('{"id": "r", "method": "x\\udc00", "params": []}'))
+    assert json.loads(reply_text(reply)) == {
+        'id': 'r', 'result': '', 'error': 'unsupported method: x\udc00'}
+
+
+def test_a_reply_writes_text_as_utf8_and_only_a_lone_surrogate_escaped():
+    body = json.dumps(sign_request(CJK + EMOJI), ensure_ascii=False)
+    text = reply_text(bunker().handle(raw_event(body.replace('"big"', '"\\ud800"'))))
+    assert CJK in text and EMOJI in text and '"\\ud800"' in text
 
 
 def test_an_event_that_fails_verification_is_dropped():

@@ -14,6 +14,7 @@ from .signer import Signer
 KIND = 24133
 
 _HEX = re.compile(r'[0-9a-f]+')
+_SURROGATE = re.compile('[\ud800-\udfff]')
 
 
 def verify(event: dict[str, Any]) -> str:
@@ -62,7 +63,7 @@ def seal(body: dict[str, Any], author: Signer, recipient: str, shared_x: bytes,
 
     Raises ValueError when NIP-44 is used and the JSON is over 65535 bytes.
     """
-    text = json.dumps(body)
+    text = dumps(body)
     if legacy:
         content = nip04.encrypt(text, shared_x)
     else:
@@ -70,6 +71,18 @@ def seal(body: dict[str, Any], author: Signer, recipient: str, shared_x: bytes,
     return nip01.finalize_event(
         {'kind': KIND, 'tags': [['p', recipient]], 'content': content, 'created_at': created_at},
         author.pubkey.hex(), author.sign)
+
+
+def dumps(body: dict[str, Any]) -> str:
+    """The JSON that seal encrypts: UTF-8 text, with a lone surrogate escaped."""
+    text = json.dumps(body, ensure_ascii=False)
+    # UTF-8 cannot carry a lone surrogate, and an escape keeps the client's id as sent.
+    return _SURROGATE.sub(lambda m: f'\\u{ord(m.group()):04x}', text)
+
+
+def fits(body: dict[str, Any]) -> bool:
+    """Whether seal can carry body over NIP-44."""
+    return len(dumps(body).encode()) <= nip44.MAX_PLAINTEXT
 
 
 def _hex(value: Any, length: int) -> bool:
