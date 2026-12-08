@@ -49,6 +49,22 @@ def test_no_card_signs_with_its_own_key(tmp_path, monkeypatch):
     assert seen['user'].pubkey != seen['transport'].pubkey
 
 
+def test_a_card_run_serves_the_identity_and_stops_the_session(tmp_path, monkeypatch):
+    seen, stopped = {}, []
+
+    class Session:
+        def stop(self):
+            stopped.append(True)
+
+    async def fake_run(cfg, transport, user):
+        seen.update(user=user)
+
+    monkeypatch.setattr(cli, 'open_card', lambda cfg, path: (Session(), USER))
+    monkeypatch.setattr(cli, 'run', fake_run)
+    assert cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=False) == 0
+    assert seen['user'] is USER and stopped == [True]
+
+
 def request(transport, method, params):
     return envelope.seal({'id': method, 'method': method, 'params': params}, CLIENT,
                          transport.pubkey.hex(), CLIENT.ecdh(transport.pubkey))

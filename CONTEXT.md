@@ -25,7 +25,7 @@ _Avoid_: PIN file (that is where it lives), saved PIN
 ### Card
 
 **Card session**:
-The bunker's use of the Keycard it serves, for as long as the bunker runs: open while the card is inserted and its PIN verified, closed otherwise. Every identity signs and computes ECDH through it.
+The bunker's use of the Keycard it serves, for as long as the bunker runs: open once the card is inserted, its PIN verified and its identities checked, closed otherwise. Every identity on the card signs and computes ECDH through it.
 _Avoid_: card connection, secure channel (that is the applet's)
 
 **Identity**:

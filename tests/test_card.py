@@ -160,7 +160,7 @@ def rig(tmp_path, monkeypatch):
         presences.append(FakePresence())
         return presences[-1]
 
-    def make(version=(4, 0), pin='123456', start=True, **cfg_kwargs):
+    def make(version=(4, 0), pin='123456', start=True, identity=True, **cfg_kwargs):
         # No PIN in the session's config, so only the CardPin can supply it.
         cfg = KeycardConfig(**cfg_kwargs)
 
@@ -171,7 +171,7 @@ def rig(tmp_path, monkeypatch):
         card_pin = CardPin.resolve(pin, config_file, StateDir(tmp_path), environ={},
                                    prompt=lambda text: None)
         session = CardSession(cfg, card_pin, factory, lambda: list(state['readers']), presence)
-        user = session.identity(cfg.key_path, StateDir(tmp_path).user_pubkey)
+        user = session.identity(cfg.key_path, StateDir(tmp_path).user_pubkey) if identity else None
         sessions.append(session)
         if start:
             session.start()
@@ -210,6 +210,23 @@ def test_ecdh_cached_per_session(rig):
         user.ecdh(peer)
     session.attach(READER)
     user.ecdh(peer)
+    assert len([c for c in rig.cards[1].calls if c[0] == 'ecdh']) == 1
+
+
+def test_ecdh_is_cached_per_peer(rig):
+    session, user = rig.make()
+    a, b = (11).to_bytes(32, 'big'), (13).to_bytes(32, 'big')
+    assert user.ecdh(schnorr.pubkey(a)) == schnorr.ecdh_x(a, user.pubkey)
+    assert user.ecdh(schnorr.pubkey(b)) == schnorr.ecdh_x(b, user.pubkey)
+
+
+def test_ecdh_after_a_reopen_is_cached_on_the_new_card(rig):
+    session, user = rig.make()
+    peer = schnorr.pubkey((11).to_bytes(32, 'big'))
+    rig.cards[0].fail_next = CardConnectionException('card was reset')
+    user.ecdh(peer)
+    user.ecdh(peer)
+    assert len(rig.cards) == 2
     assert len([c for c in rig.cards[1].calls if c[0] == 'ecdh']) == 1
 
 
@@ -365,10 +382,53 @@ def test_a_second_identity_from_another_card_refuses_it_before_the_pin(rig, capl
     assert verify_calls(rig.cards[0]) == []
 
 
-def test_an_identity_is_added_while_no_card_is_open(rig):
+def test_a_first_identity_from_another_card_refuses_it_before_the_pin(rig):
+    (rig.path / 'user.pubkey').write_text(f'{schnorr.pubkey(SECKEY).hex()}\n{"02" * 32}\n')
+    session, user, agent = two_identities(rig)
+    assert not session.present and 'key UID' in session.refused
+    assert verify_calls(rig.cards[0]) == []
+    assert not (rig.path / 'agent.pubkey').exists()
+
+
+def test_a_first_identity_with_another_key_refuses_the_card_and_keeps_its_file(rig):
+    wrong = schnorr.pubkey((9).to_bytes(32, 'big')).hex() + '\n'
+    (rig.path / 'user.pubkey').write_text(wrong)
+    session, user, agent = two_identities(rig)
+    assert not session.present and 'not the known user key' in session.refused
+    assert (rig.path / 'user.pubkey').read_text() == wrong
+    assert not (rig.path / 'agent.pubkey').exists()
+
+
+@pytest.mark.parametrize('readers', [[READER], []])
+def test_an_identity_cannot_be_added_once_the_session_has_started(rig, readers):
+    rig.state['readers'] = readers
     session, user = rig.make()
-    with pytest.raises(RuntimeError, match='add identities while none is'):
+    with pytest.raises(RuntimeError, match='add identities before start'):
         session.identity(PATH2, rig.path / 'agent.pubkey')
+
+
+def test_an_identity_cannot_be_added_while_a_card_is_open(rig):
+    session, user = rig.make(start=False)
+    session.attach(READER)
+    assert session.present
+    with pytest.raises(RuntimeError, match='while no card is open'):
+        session.identity(PATH2, rig.path / 'agent.pubkey')
+
+
+def test_a_key_path_without_an_identity_is_not_used(rig):
+    rig.state['card_kwargs'] = {'keys': {PATH: SECKEY, PATH2: SECKEY2}}
+    session, user = rig.make()
+    with pytest.raises(ValueError, match='no identity at'):
+        session.sign(PATH2, bytes(32))
+    with pytest.raises(ValueError, match='no identity at'):
+        session.ecdh(PATH2, schnorr.pubkey(SECKEY))
+    assert [c[0] for c in rig.cards[0].calls] == ['verify_pin', 'export_key']
+
+
+def test_a_session_without_an_identity_opens_no_card(rig):
+    session, user = rig.make(identity=False)
+    assert not session.present and 'no identity' in session.refused
+    assert not rig.cards[0].channel_open and rig.cards[0].calls == []
 
 
 def test_two_identities_cannot_share_a_pubkey_file(rig):

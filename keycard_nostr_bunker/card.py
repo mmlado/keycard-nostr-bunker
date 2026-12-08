@@ -141,6 +141,7 @@ class CardSession:
         self._watcher: threading.Thread | None = None
         self._stopping = threading.Event()
         self._lock = threading.RLock()
+        self._started = False
         self._opened: _OpenCard | None = None
         self._failed: set[str] = set()
         self._held: dict[str, float] = {}
@@ -149,8 +150,8 @@ class CardSession:
     def identity(self, key_path: str, pubkey_file: Path) -> CardIdentity:
         """Serve the key at key_path; it is checked each time a card is opened."""
         with self._lock:
-            if self._opened is not None:
-                raise RuntimeError('a card is open; add identities while none is')
+            if self._started or self._opened is not None:
+                raise RuntimeError('add identities before start() and while no card is open')
             if any(other.pubkey_file == pubkey_file for other in self._identities):
                 raise ValueError(f'{pubkey_file} is already the pubkey file of an identity')
             identity = CardIdentity(self, key_path, pubkey_file)
@@ -171,6 +172,8 @@ class CardSession:
 
     def start(self) -> None:
         """Open a session with a card already inserted, then watch the readers."""
+        with self._lock:
+            self._started = True
         readers = self._readers_fn()
         if not readers:
             log.warning('Keycard: no reader found, waiting for one')
@@ -189,6 +192,7 @@ class CardSession:
             self._watcher = None
         with self._lock:
             self._drop()
+            self._started = False
 
     def attach(self, reader: str) -> None:
         """Open a session with the card in this reader; errors are logged."""
@@ -286,18 +290,25 @@ class CardSession:
 
     def sign(self, key_path: str, digest: bytes) -> bytes:
         with self._lock:
+            self._served(key_path)
             return self._call(lambda card: card.sign_with_path(
                 digest, key_path, algorithm=SigningAlgorithm.SCHNORR_BIP340).signature)
 
     def ecdh(self, key_path: str, peer_pubkey: bytes) -> bytes:
         peer = schnorr.uncompressed(peer_pubkey)
         with self._lock:
+            self._served(key_path)
             cached = self._require().shared.get((key_path, peer_pubkey))
             if cached is not None:
                 return cached
             shared = self._call(lambda card: card.ecdh(peer, key_path))
             self._require().shared[(key_path, peer_pubkey)] = shared
             return shared
+
+    def _served(self, key_path: str) -> None:
+        # Only an identity's key is checked against its remembered pubkey at each open.
+        if not any(identity.key_path == key_path for identity in self._identities):
+            raise ValueError(f'no identity at {key_path}')
 
     def _open(self, reader: str) -> None:
         readers = self._readers_fn()
@@ -315,6 +326,8 @@ class CardSession:
             raise
 
     def _open_session(self, card: KeyCard, reader: str) -> None:
+        if not self._identities:
+            raise CardError('no identity to serve')
         info = card.select()
         version = card.version
         log.info('Keycard: applet %d.%d in %s', version[0], version[1], reader)
