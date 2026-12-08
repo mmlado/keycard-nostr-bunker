@@ -276,7 +276,7 @@ def test_a_start_without_a_pin_source_stops_before_the_relays(tmp_path, monkeypa
         pytest.fail('went past the PIN without one')
 
     monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', unreachable)
-    monkeypatch.setattr(cli, 'KeycardSigner', unreachable)
+    monkeypatch.setattr(cli, 'CardSession', unreachable)
     monkeypatch.setattr(cli, 'run', unreachable)
     assert main(['run', *c]) == 1
     assert caplog.messages[-1] == ('Keycard: no PIN: set keycard.pin, KEYCARD_NOSTR_BUNKER_PIN, '
@@ -296,7 +296,7 @@ def test_a_start_with_a_pin_of_five_digits_stops_before_the_relays(tmp_path, mon
         pytest.fail('went past a PIN that is not six digits')
 
     monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', unreachable)
-    monkeypatch.setattr(cli, 'KeycardSigner', unreachable)
+    monkeypatch.setattr(cli, 'CardSession', unreachable)
     monkeypatch.setattr(cli, 'run', unreachable)
     assert main(['run', *c]) == 1
     assert caplog.messages[-1] == ('Keycard: the PIN in keycard.pin is not six digits, 0 to 9; '
@@ -315,23 +315,53 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass',
                         lambda text: pytest.fail('asked for the PIN'))
-    signers = []
+    pins = []
 
-    class Signer:
+    class Session:
         refused, present = None, True
 
-        def __init__(self, cfg, pin, state):
-            signers.append(pin)
+        def __init__(self, cfg, pin):
+            pins.append(pin)
+
+        def identity(self, key_path, pubkey_file):
+            return object()
 
         def start(self):
             pass
 
-    monkeypatch.setattr(cli, 'KeycardSigner', Signer)
+    monkeypatch.setattr(cli, 'CardSession', Session)
     path = cli.Path(c[1])
     cli.open_card(cli.load_config(path), path)
     tried = []
-    signers[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
+    pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
     assert tried == ['123456']
+
+
+def test_open_card_serves_the_configured_key_path_from_user_pubkey(tmp_path, monkeypatch):
+    path = "m/44'/1237'/0'/0/0"
+    c = config(tmp_path, f'[keycard]\npin = "123456"\nkey_path = "{path}"\n')
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    calls, served = [], object()
+
+    class Session:
+        refused, present = None, True
+
+        def __init__(self, cfg, pin):
+            pass
+
+        def identity(self, key_path, pubkey_file):
+            calls.append(('identity', key_path, pubkey_file))
+            return served
+
+        def start(self):
+            calls.append(('start',))
+
+    monkeypatch.setattr(cli, 'CardSession', Session)
+    cfg = cli.load_config(cli.Path(c[1]))
+    session, user = cli.open_card(cfg, cli.Path(c[1]))
+    assert calls == [('identity', path, cli.state(cfg).user_pubkey), ('start',)]
+    assert isinstance(session, Session) and user is served
 
 
 @pytest.mark.parametrize('refused,present,held,logged', [
@@ -346,14 +376,17 @@ def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
 
-    class Signer:
-        def __init__(self, cfg, pin, state):
+    class Session:
+        def __init__(self, cfg, pin):
             self.refused, self.present, self.held_elsewhere = refused, present, held
+
+        def identity(self, key_path, pubkey_file):
+            return object()
 
         def start(self):
             pass
 
-    monkeypatch.setattr(cli, 'KeycardSigner', Signer)
+    monkeypatch.setattr(cli, 'CardSession', Session)
     path = cli.Path(c[1])
     cli.open_card(cli.load_config(path), path)
     assert [m for m in caplog.messages if m.startswith('Keycard:')] == ([logged] if logged else [])
