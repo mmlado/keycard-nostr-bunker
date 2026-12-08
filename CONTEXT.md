@@ -22,6 +22,16 @@ _Avoid_: rejection file, PIN hash, lockout file
 The PIN kept in the file `pin` next to the config, which a service receives as a systemd credential.
 _Avoid_: PIN file (that is where it lives), saved PIN
 
+### Card
+
+**Card session**:
+The bunker's use of the Keycard it serves, for as long as the bunker runs: open once the card is inserted, its PIN verified and its identities checked, closed otherwise. Every identity on the card signs and computes ECDH through it.
+_Avoid_: card connection, secure channel (that is the applet's)
+
+**Identity**:
+A Nostr key the bunker serves to its clients: the key at one key path on the card, or with `--no-card` a throwaway key made for the run. The pubkey of an identity on the card is remembered in `user.pubkey`, with the key UID of the card it came from.
+_Avoid_: account (in NIP-06 that is a number inside a key path), profile
+
 ### Relays
 
 **Bunker key**:

@@ -1,17 +1,19 @@
-"""Keycard-backed signer.
+"""The card session and the identities served through it.
 
 Applet 4.x signs BIP-340 Schnorr and computes ECDH on the card. Older applets
 can do neither and are ignored as if no card were inserted.
 
-The signer runs without a card: it watches the PC/SC readers, opens a session
-when the card is inserted and drops it when the card is removed. Until then
-signing and ECDH raise CardNotPresent. When pcscd goes away the session is
-dropped too, and the card is opened again once pcscd is back.
+The card session runs without a card: it watches the PC/SC readers, opens the
+card when it is inserted and drops it when the card is removed. Until then
+signing and ECDH raise CardNotPresent. When pcscd goes away the card is
+dropped too, and opened again once pcscd is back. Each identity is the key at
+one key path, served as a Signer through the one card session.
 """
 
 import logging
 import threading
 import time
+from pathlib import Path
 from typing import Callable, TypeVar
 
 from keycard import KeyCard, constants
@@ -24,7 +26,7 @@ from smartcard.System import readers as pcsc_readers
 
 from . import schnorr
 from .pcsc import PcscLost, PcscPresence, Presence, hint
-from .state import StateDir, write_private
+from .state import write_private
 from .config import KeycardConfig
 from .errors import CardError
 from .pin import CardPin
@@ -72,57 +74,106 @@ def list_readers() -> list[str]:
         raise CardError(f'PC/SC not available: {e}; {hint(e.hresult)}') from e
 
 
-class _Session:
+class _OpenCard:
     def __init__(self, card: KeyCard, reader: str, version: tuple[int, int]):
         self.card = card
         self.reader = reader
         self.version = version
-        # Per-peer ECDH results; dies with the session, so nothing survives the card.
-        self.shared: dict[bytes, bytes] = {}
+        # Dropped with the card, so no ECDH result outlives it.
+        self.shared: dict[tuple[str, bytes], bytes] = {}
 
 
-class KeycardSigner:
-    def __init__(self, cfg: KeycardConfig, pin: CardPin, state: StateDir,
+class CardIdentity:
+    """The key at one key path on the card, served through the card session."""
+
+    def __init__(self, session: 'CardSession', key_path: str, pubkey_file: Path):
+        self._session = session
+        self.key_path = key_path
+        self.pubkey_file = pubkey_file
+        self._pubkey: bytes | None = None
+        self.key_uid: bytes | None = None
+        self._load()
+
+    @property
+    def pubkey(self) -> bytes:
+        if self._pubkey is None:
+            raise CardNotPresent(IN_USE if self._session.held_elsewhere else 'Keycard not present')
+        return self._pubkey
+
+    def sign(self, digest: bytes) -> bytes:
+        return self._session.sign(self.key_path, digest)
+
+    def ecdh(self, peer_pubkey: bytes) -> bytes:
+        return self._session.ecdh(self.key_path, peer_pubkey)
+
+    def _check(self, pubkey: bytes) -> None:
+        if self._pubkey is not None and pubkey != self._pubkey:
+            raise CardError('the key on the card is not the known user key',
+                            f'after changing key_path ({self.key_path}), '
+                            f'delete {self.pubkey_file}')
+
+    def _remember(self, pubkey: bytes, key_uid: bytes) -> None:
+        if self._pubkey is None or self.key_uid is None:
+            self._pubkey, self.key_uid = pubkey, key_uid
+            write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
+
+    def _load(self) -> None:
+        if not self.pubkey_file.exists():
+            return
+        lines = self.pubkey_file.read_text().split()
+        if lines:
+            self._pubkey = bytes.fromhex(lines[0])
+        if len(lines) > 1:
+            self.key_uid = bytes.fromhex(lines[1])
+
+
+class CardSession:
+    def __init__(self, cfg: KeycardConfig, pin: CardPin,
                  card_factory: Callable[[list[bytes]], KeyCard] = _new_card,
                  readers_fn: Callable[[], list[str]] = list_readers,
                  presence_factory: Callable[[], Presence] | None = PcscPresence):
         self._cfg = cfg
         self._pin = pin
-        self._pubkey_file = state.user_pubkey
+        self._identities: list[CardIdentity] = []
         self._card_factory = card_factory
         self._readers_fn = readers_fn
         self._presence_factory = presence_factory
         self._watcher: threading.Thread | None = None
         self._stopping = threading.Event()
         self._lock = threading.RLock()
-        self._session: _Session | None = None
+        self._started = False
+        self._opened: _OpenCard | None = None
         self._failed: set[str] = set()
         self._held: dict[str, float] = {}
         self.refused: str | None = None
-        self._pubkey: bytes | None = None
-        self._key_uid: bytes | None = None
-        self._load_identity()
 
-    @property
-    def pubkey(self) -> bytes:
-        if self._pubkey is None:
-            raise CardNotPresent(IN_USE if self.held_elsewhere else 'Keycard not present')
-        return self._pubkey
+    def identity(self, key_path: str, pubkey_file: Path) -> CardIdentity:
+        """Serve the key at key_path; it is checked each time a card is opened."""
+        with self._lock:
+            if self._started or self._opened is not None:
+                raise RuntimeError('add identities before start() and while no card is open')
+            if any(other.pubkey_file == pubkey_file for other in self._identities):
+                raise ValueError(f'{pubkey_file} is already the pubkey file of an identity')
+            identity = CardIdentity(self, key_path, pubkey_file)
+            self._identities.append(identity)
+            return identity
 
     @property
     def present(self) -> bool:
-        return self._session is not None
+        return self._opened is not None
 
     @property
     def held_elsewhere(self) -> bool:
-        return self._session is None and bool(self._held)
+        return self._opened is None and bool(self._held)
 
     @property
     def version(self) -> tuple[int, int]:
-        return self._session.version if self._session else (0, 0)
+        return self._opened.version if self._opened else (0, 0)
 
     def start(self) -> None:
         """Open a session with a card already inserted, then watch the readers."""
+        with self._lock:
+            self._started = True
         readers = self._readers_fn()
         if not readers:
             log.warning('Keycard: no reader found, waiting for one')
@@ -141,6 +192,7 @@ class KeycardSigner:
             self._watcher = None
         with self._lock:
             self._drop()
+            self._started = False
 
     def attach(self, reader: str) -> None:
         """Open a session with the card in this reader; errors are logged."""
@@ -148,9 +200,9 @@ class KeycardSigner:
             if self._cfg.reader and self._cfg.reader not in reader:
                 log.info('Keycard: ignoring reader %s', reader)
                 return
-            if self._session is not None:
-                if self._session.reader != reader:
-                    log.info('Keycard: already using %s, ignoring %s', self._session.reader, reader)
+            if self._opened is not None:
+                if self._opened.reader != reader:
+                    log.info('Keycard: already using %s, ignoring %s', self._opened.reader, reader)
                 return
             if reader in self._failed:
                 log.debug('Keycard: %s was refused, waiting for a different card', reader)
@@ -176,7 +228,7 @@ class KeycardSigner:
             self._failed.discard(reader)
             self._held.pop(reader, None)
             self.refused = None
-            if self._session is not None and self._session.reader == reader:
+            if self._opened is not None and self._opened.reader == reader:
                 log.warning('Keycard: card removed from %s', reader)
                 self._drop()
 
@@ -221,7 +273,7 @@ class KeycardSigner:
     def _retry_held(self, present: set[str]) -> None:
         # Another program letting go of a card does not change which readers hold one.
         with self._lock:
-            if self._session is not None:
+            if self._opened is not None:
                 return
             due = [reader for reader, at in self._held.items()
                    if reader in present and at <= time.monotonic()]
@@ -236,21 +288,27 @@ class KeycardSigner:
             self._held.clear()
             self.refused = None
 
-    def sign(self, digest: bytes) -> bytes:
+    def sign(self, key_path: str, digest: bytes) -> bytes:
         with self._lock:
+            self._served(key_path)
             return self._call(lambda card: card.sign_with_path(
-                digest, self._cfg.key_path,
-                algorithm=SigningAlgorithm.SCHNORR_BIP340).signature)
+                digest, key_path, algorithm=SigningAlgorithm.SCHNORR_BIP340).signature)
 
-    def ecdh(self, peer_pubkey: bytes) -> bytes:
+    def ecdh(self, key_path: str, peer_pubkey: bytes) -> bytes:
         peer = schnorr.uncompressed(peer_pubkey)
         with self._lock:
-            cached = self._require().shared.get(peer_pubkey)
+            self._served(key_path)
+            cached = self._require().shared.get((key_path, peer_pubkey))
             if cached is not None:
                 return cached
-            shared = self._call(lambda card: card.ecdh(peer, self._cfg.key_path))
-            self._require().shared[peer_pubkey] = shared
+            shared = self._call(lambda card: card.ecdh(peer, key_path))
+            self._require().shared[(key_path, peer_pubkey)] = shared
             return shared
+
+    def _served(self, key_path: str) -> None:
+        # Only an identity's key is checked against its remembered pubkey at each open.
+        if not any(identity.key_path == key_path for identity in self._identities):
+            raise ValueError(f'no identity at {key_path}')
 
     def _open(self, reader: str) -> None:
         readers = self._readers_fn()
@@ -268,6 +326,8 @@ class KeycardSigner:
             raise
 
     def _open_session(self, card: KeyCard, reader: str) -> None:
+        if not self._identities:
+            raise CardError('no identity to serve')
         info = card.select()
         version = card.version
         log.info('Keycard: applet %d.%d in %s', version[0], version[1], reader)
@@ -278,9 +338,10 @@ class KeycardSigner:
         if not info.key_uid:
             raise CardError('card has no key loaded')
         key_uid = bytes(info.key_uid)
-        if self._key_uid is not None and key_uid != self._key_uid:
-            raise CardError('not the known user card (key UID differs); insert the right card',
-                            f'after loading a new key, delete {self._pubkey_file}')
+        for identity in self._identities:
+            if identity.key_uid is not None and key_uid != identity.key_uid:
+                raise CardError('not the known user card (key UID differs); insert the right card',
+                                f'after loading a new key, delete {identity.pubkey_file}')
 
         def verify(pin: str) -> bool:
             try:
@@ -297,48 +358,46 @@ class KeycardSigner:
 
         self._pin.unlock(key_uid, info.pin_retries, verify)
         log.info('Keycard: PIN verified')
-        pubkey = self._export_pubkey(card)
-        if self._pubkey is not None and pubkey != self._pubkey:
-            raise CardError('the key on the card is not the known user key',
-                            f'after changing key_path ({self._cfg.key_path}), '
-                            f'delete {self._pubkey_file}')
-        if self._pubkey is None or self._key_uid is None:
-            self._pubkey, self._key_uid = pubkey, key_uid
-            self._save_identity()
-        self._session = _Session(card, reader, version)
+        pubkeys = [self._export_pubkey(card, identity.key_path) for identity in self._identities]
+        # A failed check must change no pubkey file.
+        for identity, pubkey in zip(self._identities, pubkeys):
+            identity._check(pubkey)
+        for identity, pubkey in zip(self._identities, pubkeys):
+            identity._remember(pubkey, key_uid)
+        self._opened = _OpenCard(card, reader, version)
         self.refused = None
         self._failed.discard(reader)
         log.info('Keycard: ready')
 
     def _drop(self) -> None:
-        if self._session is None:
+        if self._opened is None:
             return
         try:
-            self._session.card.transport.disconnect()
+            self._opened.card.transport.disconnect()
         except Exception:
             pass
-        self._session = None
+        self._opened = None
 
-    def _require(self) -> _Session:
-        if self._session is None:
+    def _require(self) -> _OpenCard:
+        if self._opened is None:
             if self.refused:
                 raise CardNotPresent(f'Keycard refused: {self.refused}')
             if self._held:
                 raise CardNotPresent(IN_USE)
             raise CardNotPresent('Keycard not present')
-        return self._session
+        return self._opened
 
     def _call(self, op: Callable[[KeyCard], T]) -> T:
-        session = self._require()
+        opened = self._require()
         try:
-            return op(session.card)
+            return op(opened.card)
         except (SmartcardException, KeyCardError) as e:
             log.warning('Keycard: %s; reopening the session', e)
         except SignerUnavailable:
             raise
         except Exception as e:
-            raise CardNotPresent(f'Keycard refused: {_refusal(session.reader, e)}') from e
-        reader = session.reader
+            raise CardNotPresent(f'Keycard refused: {_refusal(opened.reader, e)}') from e
+        reader = opened.reader
         self._drop()
         try:
             self._open(reader)
@@ -352,13 +411,13 @@ class KeycardSigner:
             self._failed.add(reader)
             self.refused = _refusal(reader, e)
             raise CardNotPresent(f'Keycard refused: {self.refused}') from e
-        session = self._require()
+        opened = self._require()
         try:
-            return op(session.card)
+            return op(opened.card)
         except SignerUnavailable:
             raise
         except Exception as e:
-            raise CardNotPresent(f'Keycard refused: {_refusal(session.reader, e)}') from e
+            raise CardNotPresent(f'Keycard refused: {_refusal(opened.reader, e)}') from e
 
     def _trusted_cas(self) -> list[bytes]:
         cas = [constants.OFFICIAL_CA_PUBLIC_KEY]
@@ -367,22 +426,8 @@ class KeycardSigner:
         cas.extend(bytes.fromhex(key) for key in self._cfg.ca_public_keys)
         return cas
 
-    def _export_pubkey(self, card: KeyCard) -> bytes:
-        exported = card.export_key(
-            DerivationOption.DERIVE, public_only=True, keypath=self._cfg.key_path)
+    def _export_pubkey(self, card: KeyCard, key_path: str) -> bytes:
+        exported = card.export_key(DerivationOption.DERIVE, public_only=True, keypath=key_path)
         if not exported.public_key:
             raise CardError('card returned no public key')
         return exported.public_key[1:33]
-
-    def _load_identity(self) -> None:
-        if not self._pubkey_file.exists():
-            return
-        lines = self._pubkey_file.read_text().split()
-        if lines:
-            self._pubkey = bytes.fromhex(lines[0])
-        if len(lines) > 1:
-            self._key_uid = bytes.fromhex(lines[1])
-
-    def _save_identity(self) -> None:
-        assert self._pubkey is not None and self._key_uid is not None
-        write_private(self._pubkey_file, f'{self._pubkey.hex()}\n{self._key_uid.hex()}\n')

@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from . import __version__, service
 from .admission import CONFIG, Admission, AdmissionError, Approver, ClientRecord, defer
-from .card import CardError, KeycardSigner, list_readers
+from .card import CardError, CardIdentity, CardSession, list_readers
 from .config import Config, load_config
 from .configure import SetupCancelled, setup, write_template
 from .nip46 import Bunker
@@ -251,15 +251,16 @@ def show_url_command(cfg: Config) -> int:
     return 0
 
 
-def open_card(cfg: Config, config_path: Path) -> KeycardSigner:
+def open_card(cfg: Config, config_path: Path) -> tuple[CardSession, CardIdentity]:
     pin = CardPin.resolve(cfg.keycard.pin, config_path, state(cfg))
-    signer = KeycardSigner(cfg.keycard, pin, state(cfg))
-    signer.start()
-    if signer.refused:
-        log.error('Keycard: refused: %s', signer.refused)
-    elif not signer.present and not signer.held_elsewhere:
+    session = CardSession(cfg.keycard, pin)
+    user = session.identity(cfg.keycard.key_path, state(cfg).user_pubkey)
+    session.start()
+    if session.refused:
+        log.error('Keycard: refused: %s', session.refused)
+    elif not session.present and not session.held_elsewhere:
         log.warning('Keycard: not present, waiting for it')
-    return signer
+    return session, user
 
 
 async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
@@ -438,14 +439,14 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
     log.info('Bunker pubkey: %s', transport.pubkey.hex())
     warn_if_open(state(cfg))
 
-    card: KeycardSigner | None = None
+    card: CardSession | None = None
     if no_card:
         # Not the transport key, or a client allowed to decrypt could read other clients' traffic.
         user: Signer = SoftwareSigner.generate()
         log.warning('No card: signing with a throwaway key made for this run')
     else:
         try:
-            card = user = open_card(cfg, config_path)
+            card, user = open_card(cfg, config_path)
         except CardError as e:
             log.error('Keycard: %s', e)
             return 1
