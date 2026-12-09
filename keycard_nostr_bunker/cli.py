@@ -451,13 +451,12 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
             log.error('Keycard: %s', e)
             return 1
     try:
-        log.info('User pubkey: %s', user.pubkey.hex())
-    except SignerUnavailable:
-        log.info('User pubkey: unknown until the bunker opens the Keycard')
-    log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
-             else f'allowed_kinds {cfg.signing.allowed_kinds}')
-
-    try:
+        try:
+            log.info('User pubkey: %s', user.pubkey.hex())
+        except SignerUnavailable:
+            log.info('User pubkey: unknown until the bunker opens the Keycard')
+        log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
+                 else f'allowed_kinds {cfg.signing.allowed_kinds}')
         asyncio.run(run(cfg, transport, user))
     finally:
         if session is not None:

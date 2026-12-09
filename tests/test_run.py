@@ -5,6 +5,7 @@ import functools
 import itertools
 import logging
 import threading
+from types import SimpleNamespace
 
 import pytest
 from relays import FakeRelay, StandInRelay
@@ -50,21 +51,27 @@ def test_no_card_signs_with_its_own_key(tmp_path, monkeypatch):
     assert seen['user'].pubkey != seen['transport'].pubkey
 
 
-def card_run(tmp_path, monkeypatch, user):
-    """Run the bunker on a card session whose identity is user; return what run() got."""
-    served, stopped = [], []
+def fake_open_card(monkeypatch, user, raises=None):
+    """Make open_card return a session whose identity is user; the result records the run."""
+    seen = SimpleNamespace(served=[], stopped=0)
 
     class Session:
         def stop(self):
-            stopped.append(True)
+            seen.stopped += 1
 
     async def fake_run(cfg, transport, user):
-        served.append(user)
+        assert not seen.stopped
+        seen.served.append(user)
+        if raises:
+            raise raises
 
     monkeypatch.setattr(cli, 'open_card', lambda cfg, path: (Session(), user))
     monkeypatch.setattr(cli, 'run', fake_run)
-    code = cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=False)
-    return code, served, stopped
+    return seen
+
+
+def card_run(tmp_path):
+    return cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=False)
 
 
 class Unknown:
@@ -77,19 +84,32 @@ class Unknown:
 
 
 def test_a_card_run_serves_the_identity_and_stops_the_session(tmp_path, monkeypatch):
-    assert card_run(tmp_path, monkeypatch, USER) == (0, [USER], [True])
+    seen = fake_open_card(monkeypatch, USER)
+    assert card_run(tmp_path) == 0
+    assert seen.served == [USER] and seen.stopped == 1
 
 
 def test_a_card_run_starts_while_the_pubkey_is_unknown(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
     user = Unknown(SignerUnavailable('Keycard not present'))
-    assert card_run(tmp_path, monkeypatch, user) == (0, [user], [True])
+    seen = fake_open_card(monkeypatch, user)
+    assert card_run(tmp_path) == 0
+    assert seen.served == [user] and seen.stopped == 1
     assert 'User pubkey: unknown until the bunker opens the Keycard' in caplog.messages
 
 
-def test_a_pubkey_that_fails_otherwise_stops_the_run(tmp_path, monkeypatch):
+def test_an_interrupted_card_run_stops_the_session(tmp_path, monkeypatch):
+    seen = fake_open_card(monkeypatch, USER, raises=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        card_run(tmp_path)
+    assert seen.served == [USER] and seen.stopped == 1
+
+
+def test_a_pubkey_that_fails_otherwise_stops_the_run_and_the_session(tmp_path, monkeypatch):
+    seen = fake_open_card(monkeypatch, Unknown(RuntimeError('a bug')))
     with pytest.raises(RuntimeError, match='a bug'):
-        card_run(tmp_path, monkeypatch, Unknown(RuntimeError('a bug')))
+        card_run(tmp_path)
+    assert seen.served == [] and seen.stopped == 1
 
 
 def request(transport, method, params):
