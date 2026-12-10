@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from . import envelope, nip01, nip04, nip44
 from .admission import Admission, AdmissionError
-from .config import SigningConfig
+from .config import DEFAULT_IDENTITY, SigningConfig
 from .replay import ReplayWindow
 from .signer import Signer, SignerUnavailable
 
@@ -24,19 +24,23 @@ class Bunker:
     """Verifies and decrypts kind:24133 requests, serves them, signs the replies.
 
     transport: the bunker key clients address; user: the identity that signs;
-    admission: who may connect and what each client may ask for.
+    admission: who may connect and what each client may ask for; label, when
+    given, names the identity at the start of each log line.
 
     handle may run on several threads at once; the user signer serializes
     its own card access and admission its own state.
     """
 
     def __init__(self, transport: Signer, user: Signer, signing: SigningConfig,
-                 admission: Admission, replay: ReplayWindow | None = None):
+                 admission: Admission, replay: ReplayWindow | None = None, label: str = ''):
         self.transport = transport
         self.user = user
         self.signing = signing
         self.admission = admission
         self.replay = replay if replay is not None else ReplayWindow()
+        self._tag = f'[{label}] ' if label else ''
+        self._kinds = ('signing.allowed_kinds' if label in ('', DEFAULT_IDENTITY)
+                       else 'allowed_kinds')
         self._transport_shared: dict[str, bytes] = {}
 
     def handle(self, event: dict[str, Any], source: str = '') -> dict[str, Any] | None:
@@ -52,13 +56,13 @@ class Bunker:
                                      self.admission.known(client)):
                 return None
         except (ValueError, TypeError, KeyError) as e:
-            log.warning('NIP-46 rejected event: %s', e)
+            log.warning('%sNIP-46 rejected event: %s', self._tag, e)
             return None
         legacy = envelope.is_legacy(event)
         try:
             request = envelope.unseal(event, self._transport_shared_x(client))
         except (ValueError, KeyError) as e:
-            log.warning('NIP-46 bad request from %s: %s', client, e)
+            log.warning('%sNIP-46 bad request from %s: %s', self._tag, client, e)
             return None
         request_id = request.get('id')
         method = request.get('method')
@@ -66,7 +70,7 @@ class Bunker:
             return None
         params = request.get('params')
         params = params if isinstance(params, list) else []
-        log.debug('NIP-46 %s from %s...', method, client[:8])
+        log.debug('%sNIP-46 %s from %s...', self._tag, method, client[:8])
 
         def fits(result: str) -> bool:
             return legacy or envelope.fits({'id': request_id, 'result': result, 'error': None})
@@ -77,19 +81,19 @@ class Bunker:
         except (RequestError, AdmissionError, SignerUnavailable) as e:
             result, error = '', str(e)
         except Exception as e:
-            log.exception('NIP-46 %s failed', method)
+            log.exception('%sNIP-46 %s failed', self._tag, method)
             result, error = '', f'{method} failed: {e}'
 
         try:
             reply = self._reply(client, request_id, result, error, legacy)
         except ValueError as e:
-            log.warning('NIP-46 %s: cannot encrypt the reply: %s', method, e)
+            log.warning('%sNIP-46 %s: cannot encrypt the reply: %s', self._tag, method, e)
             error = f'{method} failed: reply exceeds the NIP-44 size limit'
             try:
                 reply = self._reply(client, request_id, '', error, legacy)
             except ValueError:
                 return None
-        log.info('NIP-46 %s -> %s', _label(method, params), error or 'ok')
+        log.info('%sNIP-46 %s -> %s', self._tag, _label(method, params), error or 'ok')
         return reply
 
     def _dispatch(self, method: str, params: list, client: str, source: str,
@@ -99,7 +103,7 @@ class Bunker:
             requested = params[2] if len(params) > 2 else None
             return self.admission.connect(client, secret, requested, source)
         if not self.admission.admitted(client):
-            log.info('NIP-46 %s from unauthorized %s', method, client)
+            log.info('%sNIP-46 %s from unauthorized %s', self._tag, method, client)
             raise AdmissionError('unauthorized')
         if method == 'sign_event':
             return self._sign_event(params, fits)
@@ -123,7 +127,7 @@ class Bunker:
         unsigned = _unsigned(params)
         kind = int(unsigned['kind'])
         if not self._approved(kind):
-            raise RequestError(f'kind {kind} is not in signing.allowed_kinds')
+            raise RequestError(f'kind {kind} is not in {self._kinds}')
         # A signature is 64 bytes whatever it signs, so the reply's size is known before signing.
         event = nip01.finalize_event(unsigned, self.user.pubkey.hex(), lambda digest: bytes(64))
         if not fits(_event_json(event)):
@@ -155,6 +159,34 @@ class Bunker:
                legacy: bool) -> dict[str, Any]:
         return envelope.seal({'id': request_id, 'result': result, 'error': error},
                              self.transport, client, self._transport_shared_x(client), legacy)
+
+
+class Router:
+    """Hands each request event to the bunker whose bunker key its p tag names."""
+
+    def __init__(self, bunkers: list[Bunker]):
+        self._by_key = {bunker.transport.pubkey.hex(): bunker for bunker in bunkers}
+        if len(self._by_key) != len(bunkers):
+            raise ValueError('two bunkers have the same bunker key')
+
+    @property
+    def bunker_keys(self) -> list[str]:
+        return list(self._by_key)
+
+    def handle(self, event: dict[str, Any], source: str = '') -> dict[str, Any] | None:
+        bunker = self._addressed(event)
+        if bunker is None:
+            log.debug('NIP-46 event names no bunker key of ours')
+            return None
+        return bunker.handle(event, source)
+
+    def _addressed(self, event: dict[str, Any]) -> Bunker | None:
+        tags = event.get('tags')
+        for tag in tags if isinstance(tags, list) else []:
+            if isinstance(tag, list) and len(tag) > 1 and tag[0] == 'p' \
+                    and isinstance(tag[1], str) and tag[1] in self._by_key:
+                return self._by_key[tag[1]]
+        return None
 
 
 def _hex(value: Any, length: int) -> bool:

@@ -1,4 +1,6 @@
 import logging
+import os
+import stat
 import sys
 from types import SimpleNamespace
 
@@ -8,16 +10,17 @@ from keycard_nostr_bunker import cli
 from keycard_nostr_bunker.admission import Admission, AdmissionError, defer
 from keycard_nostr_bunker.cli import build_parser, main
 from keycard_nostr_bunker.configure import SetupCancelled
-from keycard_nostr_bunker.identity import Identity
+from keycard_nostr_bunker.identity import Identity, identities
 from keycard_nostr_bunker.state import StateDir
 from keycard_nostr_bunker.signer import SoftwareSigner
 
 PUBKEY = 'ab' * 32
 
 
-def ask(tmp_path, pubkey=PUBKEY, perms='', secret=None):
+def ask(tmp_path, pubkey=PUBKEY, perms='', secret=None, identity=None):
     """Park a client the way the bunker does when approval is on."""
-    bunker = Admission(StateDir(tmp_path), secret=secret or '', approver=defer)
+    state = StateDir(tmp_path) if identity is None else StateDir(tmp_path).identity(identity)
+    bunker = Admission(state, secret=secret or '', approver=defer)
     with pytest.raises(AdmissionError, match='pending approval'):
         bunker.connect(pubkey, secret or bunker.secret, perms, 'wss://relay.example')
 
@@ -320,8 +323,8 @@ def fake_session(monkeypatch, refused=None, present=True, held=False):
             seen.session = self
             self.refused, self.present, self.held_elsewhere = refused, present, held
 
-        def add_identity(self, key_path, pubkey_file):
-            seen.calls.append(('add_identity', key_path, pubkey_file))
+        def add_identity(self, key_path, pubkey_file, name):
+            seen.calls.append(('add_identity', key_path, pubkey_file, name))
             return seen.user
 
         def start(self):
@@ -340,7 +343,7 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
     seen = fake_session(monkeypatch)
     path = cli.Path(c[1])
     cfg = cli.load_config(path)
-    cli.open_card(cfg, path, Identity(cfg))
+    cli.open_card(cfg, path, [Identity(cfg)])
     tried = []
     seen.pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
     assert tried == ['123456']
@@ -353,9 +356,9 @@ def test_open_card_serves_the_configured_key_path_from_user_pubkey(tmp_path, mon
         monkeypatch.delenv(name, raising=False)
     seen = fake_session(monkeypatch)
     cfg = cli.load_config(cli.Path(c[1]))
-    session, user = cli.open_card(cfg, cli.Path(c[1]), Identity(cfg))
-    assert seen.calls == [('add_identity', path, tmp_path / 'user.pubkey'), ('start',)]
-    assert session is seen.session and user is seen.user
+    session, users = cli.open_card(cfg, cli.Path(c[1]), [Identity(cfg)])
+    assert seen.calls == [('add_identity', path, tmp_path / 'user.pubkey', ''), ('start',)]
+    assert session is seen.session and users == [seen.user]
 
 
 @pytest.mark.parametrize('refused,present,held,logged', [
@@ -372,5 +375,174 @@ def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
     fake_session(monkeypatch, refused, present, held)
     path = cli.Path(c[1])
     cfg = cli.load_config(path)
-    cli.open_card(cfg, path, Identity(cfg))
+    cli.open_card(cfg, path, [Identity(cfg)])
     assert [m for m in caplog.messages if m.startswith('Keycard:')] == ([logged] if logged else [])
+
+
+AGENT = '[[identity]]\nname = "agent"\naccount = 1\n'
+OTHER = 'cd' * 32
+
+
+def test_identity_is_an_option_of_url_and_the_clients_commands():
+    assert parse(['url', '--identity', 'agent']).identity == 'agent'
+    assert parse(['clients', 'list', '--identity', 'agent']).identity == 'agent'
+    assert parse(['clients', 'pending', '--identity', 'agent']).identity == 'agent'
+    assert parse(['clients', 'approve', PUBKEY, '--identity', 'agent']).identity == 'agent'
+    assert parse(['clients', 'revoke', PUBKEY, '--identity', 'agent']).identity == 'agent'
+    assert not hasattr(parse(['url']), 'identity')
+    with pytest.raises(SystemExit):
+        parse(['run', '--identity', 'agent'])
+
+
+def test_url_prints_the_url_of_the_identity_asked_for(tmp_path, capsys, caplog):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n' + AGENT)
+    default, agent = SoftwareSigner.generate(), SoftwareSigner.generate()
+    default.save(tmp_path / 'signer.key')
+    agent.save(tmp_path / 'identities' / 'agent' / 'signer.key')
+    for argv, key, secret in ((['url'], default, tmp_path / 'secret'),
+                              (['url', '--identity', 'default'], default, tmp_path / 'secret'),
+                              (['url', '--identity', 'agent'], agent,
+                               tmp_path / 'identities' / 'agent' / 'secret')):
+        assert main([*argv, *c]) == 0
+        url = capsys.readouterr().out.strip()
+        assert url == (f'bunker://{key.pubkey.hex()}?relay=wss://r'
+                       f'&secret={secret.read_text().strip()}')
+    assert (tmp_path / 'secret').read_text() != (tmp_path / 'identities/agent/secret').read_text()
+    assert main(['url', '--identity', 'bot', *c]) == 1
+    assert caplog.messages[-1] == 'no identity named bot; the config has default, agent'
+
+
+def test_url_of_an_identity_that_never_ran(tmp_path, caplog):
+    c = config(tmp_path, AGENT)
+    SoftwareSigner.generate().save(tmp_path / 'signer.key')
+    assert main(['url', '--identity', 'agent', *c]) == 1
+    assert caplog.messages[-1] == (f'{tmp_path}/identities/agent/signer.key does not exist yet; '
+                                   'run the bunker once first')
+    assert not (tmp_path / 'identities').exists()
+
+
+def test_with_several_identities_each_client_row_names_its_identity(tmp_path, capsys):
+    c = config(tmp_path, f'[connection]\nauthorized_clients = ["{OTHER}"]\n' + AGENT)
+    ask(tmp_path, identity='agent')
+    assert main(['clients', 'pending', *c]) == 0
+    [row] = capsys.readouterr().out.splitlines()
+    assert row.startswith(f'agent    {PUBKEY}  20')
+    assert main(['clients', 'approve', PUBKEY, *c]) == 0
+    assert capsys.readouterr().out == f'[agent] Approved {PUBKEY}, requested: nothing listed\n'
+    assert main(['clients', 'list', *c]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert rows[0] == f'default  {OTHER}  from the config'
+    assert rows[1].startswith(f'agent    {PUBKEY}  20')
+    assert main(['clients', 'list', '--identity', 'agent', *c]) == 0
+    assert capsys.readouterr().out.splitlines() == rows[1:]
+    assert main(['clients', 'pending', *c]) == 0
+    assert capsys.readouterr().out == 'No clients waiting for approval\n'
+
+
+def test_revoke_finds_the_identity_of_the_client(tmp_path, capsys):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n' + AGENT)
+    key = SoftwareSigner.generate()
+    key.save(tmp_path / 'identities' / 'agent' / 'signer.key')
+    ask(tmp_path, identity='agent')
+    assert main(['clients', 'approve', PUBKEY, *c]) == 0
+    capsys.readouterr()
+    secret = tmp_path / 'identities' / 'agent' / 'secret'
+    old = secret.read_text()
+    assert main(['clients', 'revoke', PUBKEY, *c]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f'[agent] Revoked {PUBKEY}',
+        '[agent] Secret rotated; the running bunker uses the new one at once.',
+        f'bunker://{key.pubkey.hex()}?relay=wss://r&secret={secret.read_text().strip()}']
+    assert secret.read_text() != old
+    assert not (tmp_path / 'secret').exists()
+
+
+def test_each_revoke_line_names_the_identity(tmp_path, capsys):
+    c = config(tmp_path, f'[connection]\nauthorized_clients = ["{OTHER}"]\n' + AGENT)
+    ask(tmp_path, identity='agent')
+    assert main(['clients', 'revoke', PUBKEY, *c]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f'[agent] Dropped the pending request from {PUBKEY}')
+    assert main(['clients', 'revoke', OTHER, *c]) == 1
+    assert capsys.readouterr().out.startswith(
+        f'[default] {OTHER} is in connection.authorized_clients')
+
+
+def test_the_clients_commands_make_the_identity_directories_private(tmp_path):
+    c = config(tmp_path, AGENT)
+    old = os.umask(0o022)
+    try:
+        assert main(['clients', 'revoke', PUBKEY, '--identity', 'agent', *c]) == 0
+    finally:
+        os.umask(old)
+    agent = tmp_path / 'identities' / 'agent'
+    assert stat.S_IMODE(agent.parent.stat().st_mode) == stat.S_IMODE(agent.stat().st_mode) == 0o700
+
+
+def test_a_client_of_two_identities_needs_the_choice(tmp_path, capsys):
+    c = config(tmp_path, AGENT)
+    ask(tmp_path)
+    ask(tmp_path, identity='agent')
+    for action in ('approve', 'revoke'):
+        assert main(['clients', action, PUBKEY, *c]) == 1
+        assert capsys.readouterr().out == (f'{PUBKEY} is a client of identities default, agent; '
+                                           'choose one with --identity\n')
+    assert main(['clients', 'approve', PUBKEY, '--identity', 'agent', *c]) == 0
+    assert main(['clients', 'approve', PUBKEY, *c]) == 0
+    assert capsys.readouterr().out.splitlines()[-1].startswith(f'[default] Approved {PUBKEY}')
+    assert main(['clients', 'revoke', PUBKEY, '--identity', 'default', *c]) == 0
+    assert main(['clients', 'revoke', PUBKEY, *c]) == 0
+    assert capsys.readouterr().out.splitlines()[-2] == f'[agent] Revoked {PUBKEY}'
+
+
+def test_revoke_names_the_fixed_secret_of_the_identity(tmp_path, caplog):
+    c = config(tmp_path, AGENT + 'secret = "mine"\n')
+    ask(tmp_path, secret='mine', identity='agent')
+    assert main(['clients', 'approve', PUBKEY, *c]) == 0
+    assert main(['clients', 'revoke', PUBKEY, *c]) == 0
+    assert caplog.messages[-1] == ('[agent] identity.secret is fixed in the config; change it '
+                                   'there, or the revoked client can connect again')
+    assert not (tmp_path / 'identities' / 'agent' / 'secret').exists()
+
+
+def test_a_client_of_no_identity_gets_the_default_identity_s_answer(tmp_path, capsys):
+    c = config(tmp_path, AGENT)
+    assert main(['clients', 'revoke', PUBKEY, *c]) == 0
+    assert main(['clients', 'approve', PUBKEY, *c]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f'[default] {PUBKEY} was not an admitted client'
+    assert out[1].startswith(f'[default] {PUBKEY} is not waiting for approval')
+
+
+def test_clients_of_an_unknown_identity(tmp_path, caplog):
+    c = config(tmp_path, AGENT)
+    assert main(['clients', 'list', '--identity', 'bot', *c]) == 1
+    assert caplog.messages[-1] == 'no identity named bot; the config has default, agent'
+
+
+def test_open_card_serves_every_identity_from_one_session(tmp_path, monkeypatch):
+    c = config(tmp_path, '[keycard]\npin = "123456"\n' + AGENT)
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    seen = fake_session(monkeypatch)
+    cfg = cli.load_config(cli.Path(c[1]))
+    session, users = cli.open_card(cfg, cli.Path(c[1]), identities(cfg))
+    assert seen.calls == [
+        ('add_identity', "m/43'/60'/1581'/0'/0", tmp_path / 'user.pubkey', 'default'),
+        ('add_identity', "m/44'/1237'/1'/0/0", tmp_path / 'identities/agent/user.pubkey', 'agent'),
+        ('start',)]
+    assert len(seen.pins) == 1 and users == [seen.user, seen.user]
+    with pytest.raises(cli.CardError, match='wrong PIN'):
+        seen.pins[0].unlock(b'\x01' * 32, 3, lambda pin: False)
+    assert (tmp_path / 'pin.rejected').exists()
+    assert not (tmp_path / 'identities' / 'agent' / 'pin.rejected').exists()
+
+
+@pytest.mark.parametrize('extra,tag', [('', ''), (AGENT, '[default] ')])
+def test_revoke_names_connection_secret_for_the_default_identity(tmp_path, caplog, extra, tag):
+    c = config(tmp_path, '[connection]\nsecret = "fixed"\n' + extra)
+    ask(tmp_path, secret='fixed')
+    assert main(['clients', 'approve', PUBKEY, *c]) == 0
+    assert main(['clients', 'revoke', PUBKEY, *c]) == 0
+    assert caplog.messages[-1] == (f'{tag}connection.secret is fixed in the config; change it '
+                                   'there, or the revoked client can connect again')

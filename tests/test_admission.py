@@ -2,6 +2,7 @@
 state directory stand in for the bunker and the CLI."""
 
 import fcntl
+import logging
 import os
 import stat
 import threading
@@ -338,3 +339,23 @@ def test_changes_wait_for_the_lock_file(tmp_path):
     assert done.wait(5)
     worker.join()
     assert adm.admitted(A)
+
+
+def test_with_a_name_the_log_says_whose_client_it_is(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker.admission')
+    bunker = Admission(StateDir(tmp_path), approver=defer, label='agent')
+    refused('pending approval', bunker.connect, A, bunker.secret, '', RELAY)
+    other = Admission(StateDir(tmp_path), label='agent')
+    refused('invalid secret', other.connect, B, 'x', '', RELAY)
+    Admission(StateDir(tmp_path), label='agent').approve(A)
+    no = Admission(StateDir(tmp_path), approver=lambda client, perms: False, label='agent')
+    refused('connection refused', no.connect, B, no.secret, '', RELAY)
+    yes = Admission(StateDir(tmp_path), approver=lambda client, perms: True, label='agent')
+    yes.connect(B, yes.secret, '', RELAY)
+    assert caplog.messages == [
+        f'[agent] client {A} waits for approval: keycard-nostr-bunker clients approve {A} '
+        '--identity agent',
+        f'[agent] connect from {B} with a wrong secret',
+        f'[agent] client {A} approved, requested: nothing listed',
+        f'[agent] client {B} refused',
+        f'[agent] client {B} admitted, requested: nothing listed']

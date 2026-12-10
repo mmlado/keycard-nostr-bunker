@@ -29,17 +29,21 @@ The bunker's use of the Keycard it serves, for as long as the bunker runs: open 
 _Avoid_: card connection, secure channel (that is the applet's)
 
 **Identity**:
-A Nostr key the bunker serves to its clients: the key at one key path on the card, or with `--no-card` a throwaway key made for the run. The pubkey of an identity on the card is remembered in `user.pubkey`, with the key UID of the card it came from.
+A Nostr key the bunker serves to its clients: the key at one key path on the card, or with `--no-card` a throwaway key made for the run. Each identity has a name and its own bunker key, bunker URL, admission and state directory. The pubkey of an identity on the card is remembered in its `user.pubkey`, with the key UID of the card it came from.
 _Avoid_: account (in NIP-06 that is a number inside a key path), profile
+
+**Default identity**:
+The identity at `keycard.key_path`, named `default`; its state directory is the directory of `signer.key_file`, which also holds `seen` and `pin.rejected` for every identity.
+_Avoid_: main identity, primary identity
 
 ### Relays
 
 **Bunker key**:
-The key in `signer.key` that clients address: its pubkey is the one in the `bunker://` URL, it decrypts request events and signs reply events.
+The key in an identity's `signer.key` that clients address: its pubkey is the one in that identity's `bunker://` URL, it decrypts request events and signs reply events.
 _Avoid_: transport key, signer key
 
 **Request event**:
-A kind 24133 event that a client addressed to the bunker key.
+A kind 24133 event that a client addressed to a bunker key, named in its `p` tag.
 _Avoid_: request message, relay message
 
 **Reply event**:

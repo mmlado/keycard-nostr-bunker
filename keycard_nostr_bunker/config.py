@@ -1,4 +1,5 @@
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -15,6 +16,10 @@ DEFAULT_PORTS = {'ws': 80, 'wss': 443}
 # The applet computes ECDH only under NIP-06 (m/44'/1237') and EIP-1581 (m/43'/60'/1581').
 ECDH_PREFIXES = (bytes.fromhex('8000002c800004d5'), bytes.fromhex('8000002b8000003c8000062d'))
 MIN_KEY_PATH_DEPTH = 5
+DEFAULT_IDENTITY = 'default'
+# A name is also a directory name in the state directory.
+IDENTITY_NAME = re.compile(r'[a-z0-9_-]{1,32}')
+MAX_ACCOUNT = 2**31 - 1
 
 
 @dataclass
@@ -51,12 +56,38 @@ class ConnectionConfig:
 
 
 @dataclass
+class IdentityEntry:
+    """An [[identity]] table: an identity at a NIP-06 account number, besides the default one."""
+
+    name: str = ''
+    account: int = 0
+    policy: str = ''
+    allowed_kinds: list[int] = field(default_factory=list)
+    secret: str = ''
+    rotate_secret: bool = True
+
+
+@dataclass
+class IdentityConfig:
+    name: str
+    key_path: str
+    signing: SigningConfig
+    secret: str = ''
+    rotate_secret: bool = True
+
+
+@dataclass
 class Config:
     relay: RelayConfig = field(default_factory=RelayConfig)
     keycard: KeycardConfig = field(default_factory=KeycardConfig)
     signer: SignerConfig = field(default_factory=SignerConfig)
     signing: SigningConfig = field(default_factory=SigningConfig)
     connection: ConnectionConfig = field(default_factory=ConnectionConfig)
+    extra_identities: list[IdentityConfig] = field(default_factory=list)
+
+
+def account_key_path(account: int) -> str:
+    return f"m/44'/1237'/{account}'/0/0"
 
 
 _EXPECTED: dict[Any, str] = {
@@ -100,6 +131,60 @@ def _apply(section_name: str, section: Any, values: Any) -> None:
         setattr(section, key, value)
 
 
+def _identity(values: Any, cfg: Config) -> IdentityConfig:
+    if not isinstance(values, dict):
+        raise ValueError('write each identity as an [[identity]] table')
+    entry = IdentityEntry()
+    _apply('identity', entry, values)
+    for key in ('name', 'account'):
+        if key not in values:
+            raise ValueError(f'each [[identity]] needs {key}')
+    if not IDENTITY_NAME.fullmatch(entry.name) or entry.name == DEFAULT_IDENTITY:
+        raise ValueError(f'identity.name {entry.name!r}: up to 32 lowercase letters, digits, '
+                         f'- and _, and not {DEFAULT_IDENTITY!r}')
+    if not 0 <= entry.account <= MAX_ACCOUNT:
+        raise ValueError(f'identity {entry.name}: account must be 0 to {MAX_ACCOUNT}')
+    signing = cfg.signing
+    # Otherwise kinds listed for an identity under [signing] policy = "all" would limit nothing.
+    policy = entry.policy if 'policy' in values else (
+        'allowed_kinds' if 'allowed_kinds' in values else signing.policy)
+    own = SigningConfig(policy, list(entry.allowed_kinds if 'allowed_kinds' in values
+                                     else signing.allowed_kinds))
+    if own.policy not in SIGNING_POLICIES:
+        raise ValueError(f'identity {entry.name}: policy must be one of {SIGNING_POLICIES}')
+    rotate = (entry.rotate_secret if 'rotate_secret' in values
+              else not entry.secret and cfg.connection.rotate_secret)
+    if rotate and entry.secret:
+        raise ValueError(f'identity {entry.name}: rotate_secret needs an empty secret')
+    return IdentityConfig(entry.name, account_key_path(entry.account), own, entry.secret, rotate)
+
+
+def _identities(values: Any, cfg: Config) -> list[IdentityConfig]:
+    if not isinstance(values, list):
+        raise ValueError('write each identity as an [[identity]] table')
+    identities = [_identity(entry, cfg) for entry in values]
+    names: set[str] = set()
+    paths = {KeyPath(cfg.keycard.key_path).to_string()}
+    secrets = {cfg.connection.secret: 'connection.secret'} if cfg.connection.secret else {}
+    for identity in identities:
+        if identity.name in names:
+            raise ValueError(f'two identities are named {identity.name}')
+        names.add(identity.name)
+        path = KeyPath(identity.key_path).to_string()
+        if path in paths:
+            # One key behind two bunker keys: neither signing policy would limit it.
+            raise ValueError(f'identity {identity.name}: {identity.key_path} is already the key '
+                             'path of another identity')
+        paths.add(path)
+        if identity.secret in secrets:
+            # One secret would admit a client to every identity that has it.
+            raise ValueError(f'identity {identity.name}: secret is already '
+                             f'{secrets[identity.secret]}')
+        if identity.secret:
+            secrets[identity.secret] = f'the secret of identity {identity.name}'
+    return identities
+
+
 def validate_key_path(path: str) -> None:
     try:
         key_path = KeyPath(path)
@@ -130,7 +215,7 @@ def normalize_relay_url(url: str) -> str:
     return urlunsplit((scheme, netloc, parts.path.rstrip('/'), parts.query, ''))
 
 
-def _validate(cfg: Config, path: Path) -> None:
+def _validate(cfg: Config) -> None:
     cfg.relay.urls = list(dict.fromkeys(normalize_relay_url(url) for url in cfg.relay.urls))
     for key in cfg.keycard.ca_public_keys:
         if len(key) != 66 or key[:2] not in ('02', '03') or not _is_hex(key):
@@ -146,8 +231,12 @@ def _validate(cfg: Config, path: Path) -> None:
     cfg.connection.authorized_clients = [key.lower() for key in cfg.connection.authorized_clients]
     if cfg.connection.rotate_secret and cfg.connection.secret:
         raise ValueError('connection.rotate_secret needs an empty connection.secret')
-    if (cfg.keycard.pin or cfg.connection.secret) and path.exists() \
-            and os.stat(path).st_mode & 0o077:
+
+
+def _check_private(cfg: Config, path: Path) -> None:
+    secrets = [cfg.keycard.pin, cfg.connection.secret,
+               *(identity.secret for identity in cfg.extra_identities)]
+    if any(secrets) and path.exists() and os.stat(path).st_mode & 0o077:
         raise ValueError(f'{path} holds a PIN or secret but other users can read it; '
                          f'run: chmod 600 {path}')
 
@@ -166,8 +255,10 @@ def load_config(path: str | Path) -> Config:
     data: dict[str, Any] = {}
     if path.exists():
         data = tomllib.loads(path.read_text())
-        sections = {f.name for f in fields(cfg)}
+        sections = {f.name for f in fields(cfg)} - {'extra_identities'}
         for name, values in data.items():
+            if name == 'identity':
+                continue
             if name not in sections:
                 raise ValueError(f'unknown section [{name}]')
             _apply(name, getattr(cfg, name), values)
@@ -178,5 +269,8 @@ def load_config(path: str | Path) -> Config:
     if not key_file.is_absolute():
         key_file = path.resolve().parent / key_file
     cfg.signer.key_file = str(key_file)
-    _validate(cfg, path)
+    _validate(cfg)
+    if 'identity' in data:
+        cfg.extra_identities = _identities(data['identity'], cfg)
+    _check_private(cfg, path)
     return cfg

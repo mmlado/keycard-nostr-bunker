@@ -9,7 +9,7 @@ from keycard_nostr_bunker import envelope, nip01, nip04, nip44, schnorr
 from keycard_nostr_bunker.admission import Admission, defer
 from keycard_nostr_bunker.config import SigningConfig
 from keycard_nostr_bunker.envelope import KIND
-from keycard_nostr_bunker.nip46 import Bunker
+from keycard_nostr_bunker.nip46 import Bunker, Router
 from keycard_nostr_bunker.replay import WINDOW, ReplayWindow
 from keycard_nostr_bunker.signer import SignerUnavailable, SoftwareSigner
 
@@ -110,6 +110,15 @@ def test_signing_policy_decides_for_every_client():
     call('connect', [TRANSPORT.pubkey.hex(), SECRET, 'sign_event:3'], b)
     assert sign(b, 7)['error'] is None
     assert sign(b, 3)['error'] == 'kind 3 is not in signing.allowed_kinds'
+
+
+@pytest.mark.parametrize('label,setting', [('', 'signing.allowed_kinds'),
+                                           ('default', 'signing.allowed_kinds'),
+                                           ('agent', 'allowed_kinds')])
+def test_a_refused_kind_names_the_setting_of_its_identity(label, setting):
+    b = Bunker(TRANSPORT, USER, SigningConfig('allowed_kinds', [1]),
+               Admission(None, secret=SECRET, authorized=[CLIENT.pubkey.hex()]), None, label)
+    assert sign(b, 3)['error'] == f'kind 3 is not in {setting}'
 
 
 def test_get_public_key():
@@ -424,3 +433,108 @@ def test_a_strangers_replayed_connect_is_dropped():
     stranger_connect = request('connect', [TRANSPORT.pubkey.hex(), SECRET])
     assert decrypt_reply(b.handle(stranger_connect))['error'] == 'pending approval'
     assert b.handle(stranger_connect) is None
+
+
+AGENT_KEY = SoftwareSigner((9).to_bytes(32, 'big'))
+AGENT = SoftwareSigner((11).to_bytes(32, 'big'))
+
+
+def request_to(transport, method, params, tags=None, client=CLIENT):
+    body = json.dumps({'id': method, 'method': method, 'params': params})
+    content = nip44.encrypt(body, nip44.conversation_key(client.ecdh(transport.pubkey)))
+    tags = [['p', transport.pubkey.hex()]] if tags is None else tags
+    return nip01.finalize_event({'kind': KIND, 'tags': tags, 'content': content,
+                                 'created_at': int(time.time())},
+                                client.pubkey.hex(), client.sign)
+
+
+def reply_from(transport, reply, client=CLIENT):
+    assert envelope.verify(reply) == transport.pubkey.hex()
+    return envelope.unseal(reply, client.ecdh(transport.pubkey))
+
+
+def two_bunkers(name=''):
+    """The default identity and an agent, each with a bunker key, sharing one replay window."""
+    replay = ReplayWindow()
+    authorized = {'secret': SECRET, 'authorized': [CLIENT.pubkey.hex()]}
+    default = Bunker(TRANSPORT, USER, ALL, Admission(None, **authorized), replay, name)
+    agent = Bunker(AGENT_KEY, AGENT, ALL, Admission(None, **authorized), replay,
+                   'agent' if name else '')
+    return Router([default, agent])
+
+
+def test_each_request_goes_to_the_identity_its_p_tag_names():
+    router = two_bunkers()
+    assert router.bunker_keys == [TRANSPORT.pubkey.hex(), AGENT_KEY.pubkey.hex()]
+    for transport, user in ((TRANSPORT, USER), (AGENT_KEY, AGENT)):
+        reply = router.handle(request_to(transport, 'get_public_key', []), 'wss://test')
+        assert reply_from(transport, reply)['result'] == user.pubkey.hex()
+
+
+def test_the_first_p_tag_naming_a_bunker_key_decides():
+    router = two_bunkers()
+    stranger = SoftwareSigner((13).to_bytes(32, 'big')).pubkey.hex()
+    tags = [['e', TRANSPORT.pubkey.hex()], ['p', stranger], ['p', AGENT_KEY.pubkey.hex()],
+            ['p', TRANSPORT.pubkey.hex()]]
+    reply = router.handle(request_to(AGENT_KEY, 'get_public_key', [], tags), 'wss://test')
+    assert reply_from(AGENT_KEY, reply)['result'] == AGENT.pubkey.hex()
+
+
+@pytest.mark.parametrize('tags', [
+    [], [['p']], [['p', 'ab' * 32]], [['p', ['x']]], [['e', TRANSPORT.pubkey.hex()]],
+    [['P', TRANSPORT.pubkey.hex()]], [['p', TRANSPORT.pubkey.hex().upper()]], 'p', [None],
+])
+def test_an_event_naming_no_bunker_key_gets_no_reply(tags, caplog):
+    caplog.set_level(logging.DEBUG, logger='keycard_nostr_bunker.nip46')
+    event = request_to(TRANSPORT, 'get_public_key', [], tags)
+    assert two_bunkers().handle(event, 'wss://test') is None
+    assert caplog.messages == ['NIP-46 event names no bunker key of ours']
+
+
+def test_an_event_without_tags_gets_no_reply():
+    event = request_to(TRANSPORT, 'get_public_key', [])
+    del event['tags']
+    assert two_bunkers().handle(event, 'wss://test') is None
+
+
+def test_with_a_name_each_log_line_says_whose_it_is(caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker.nip46')
+    router = two_bunkers(name='default')
+    router.handle(request_to(TRANSPORT, 'get_public_key', []), 'wss://test')
+    router.handle(request_to(AGENT_KEY, 'ping', []), 'wss://test')
+    stranger = SoftwareSigner((13).to_bytes(32, 'big'))
+    router.handle(request_to(AGENT_KEY, 'ping', [], client=stranger), 'wss://test')
+    assert caplog.messages == ['[default] NIP-46 get_public_key -> ok',
+                               '[agent] NIP-46 ping -> ok',
+                               f'[agent] NIP-46 ping from unauthorized {stranger.pubkey.hex()}',
+                               '[agent] NIP-46 ping -> unauthorized']
+
+
+def test_with_a_name_each_warning_says_whose_it_is(caplog):
+    class Broken(SoftwareSigner):
+        def sign(self, digest):
+            raise RuntimeError('boom')
+
+    admission = Admission(None, secret=SECRET, authorized=[CLIENT.pubkey.hex()])
+    router = Router([Bunker(AGENT_KEY, Broken((11).to_bytes(32, 'big')), ALL, admission,
+                            ReplayWindow(), label='agent')])
+    forged = request_to(AGENT_KEY, 'ping', [])
+    forged['content'] = forged['content'][:-4] + 'AAAA'
+    garbled = nip01.finalize_event({'kind': KIND, 'tags': [['p', AGENT_KEY.pubkey.hex()]],
+                                    'content': 'not nip44', 'created_at': int(time.time())},
+                                   CLIENT.pubkey.hex(), CLIENT.sign)
+    unsigned = {'kind': 1, 'content': '', 'tags': [], 'created_at': 1700000000}
+    for event in (forged, garbled, request_to(AGENT_KEY, 'sign_event', [json.dumps(unsigned)])):
+        router.handle(event, 'wss://test')
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [m.split(':')[0] for m in warned] == [
+        '[agent] NIP-46 rejected event', f'[agent] NIP-46 bad request from {CLIENT.pubkey.hex()}',
+        '[agent] NIP-46 sign_event failed']
+
+
+def test_two_bunkers_with_one_bunker_key_are_refused():
+    replay = ReplayWindow()
+    admission = Admission(None, secret=SECRET)
+    with pytest.raises(ValueError, match='same bunker key'):
+        Router([Bunker(TRANSPORT, USER, ALL, admission, replay),
+                Bunker(TRANSPORT, AGENT, ALL, admission, replay)])

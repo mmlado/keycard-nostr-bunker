@@ -124,6 +124,9 @@ def test_secrets_need_a_private_config(tmp_path):
         load_config(write(tmp_path, '[keycard]\npin = "123456"\n', mode=0o644))
     with pytest.raises(ValueError, match='chmod 600'):
         load_config(write(tmp_path, '[connection]\nsecret = "s"\n', mode=0o640))
+    with pytest.raises(ValueError, match='chmod 600'):
+        load_config(write(tmp_path, '[[identity]]\nname = "agent"\naccount = 1\nsecret = "s"\n',
+                          mode=0o644))
     assert load_config(write(tmp_path, '[keycard]\npin = "123456"\n')).keycard.pin == '123456'
     assert load_config(write(tmp_path, '[relay]\nurls = ["wss://a"]\n', mode=0o644))
 
@@ -134,3 +137,102 @@ def test_authorized_clients(tmp_path):
     assert cfg.connection.authorized_clients == [key.lower()]
     with pytest.raises(ValueError, match='authorized_clients'):
         load_config(write(tmp_path, '[connection]\nauthorized_clients = ["abcd"]\n'))
+
+
+AGENT = '[[identity]]\nname = "agent"\naccount = 1\n'
+
+
+def test_no_identity_entries_by_default(tmp_path):
+    assert load_config(write(tmp_path, '')).extra_identities == []
+
+
+def test_an_identity_is_at_its_account_number_and_signs_as_signing_says(tmp_path):
+    cfg = load_config(write(tmp_path, '[signing]\npolicy = "all"\n' + AGENT))
+    [agent] = cfg.extra_identities
+    assert agent.name == 'agent' and agent.key_path == "m/44'/1237'/1'/0/0"
+    assert agent.signing.policy == 'all'
+    assert agent.signing is not cfg.signing
+
+
+def test_an_identity_can_have_its_own_signing_policy(tmp_path):
+    cfg = load_config(write(tmp_path, AGENT + 'policy = "allowed_kinds"\nallowed_kinds = [1]\n'
+                            '[[identity]]\nname = "bot"\naccount = 2\nallowed_kinds = [7]\n'))
+    agent, bot = cfg.extra_identities
+    assert (agent.signing.policy, agent.signing.allowed_kinds) == ('allowed_kinds', [1])
+    assert (bot.signing.policy, bot.signing.allowed_kinds) == ('allowed_kinds', [7])
+    assert cfg.signing.allowed_kinds == list(USUAL_KINDS)
+
+
+def test_policy_alone_takes_the_kinds_of_signing_and_kinds_alone_limit_to_them(tmp_path):
+    cfg = load_config(write(tmp_path, '[signing]\npolicy = "all"\nallowed_kinds = [1, 7]\n'
+                            + AGENT + 'policy = "allowed_kinds"\n'
+                            '[[identity]]\nname = "bot"\naccount = 2\nallowed_kinds = []\n'))
+    agent, bot = cfg.extra_identities
+    assert (agent.signing.policy, agent.signing.allowed_kinds) == ('allowed_kinds', [1, 7])
+    assert (bot.signing.policy, bot.signing.allowed_kinds) == ('allowed_kinds', [])
+
+
+@pytest.mark.parametrize('text,secret,rotate', [
+    (AGENT, '', True),
+    ('[connection]\nrotate_secret = false\n' + AGENT, '', False),
+    ('[connection]\nsecret = "fixed"\n' + AGENT, '', False),
+    ('[connection]\nsecret = "fixed"\n' + AGENT + 'rotate_secret = true\n', '', True),
+    (AGENT + 'secret = "mine"\n', 'mine', False),
+    (AGENT + 'rotate_secret = false\n', '', False),
+])
+def test_an_identity_s_secret_and_rotation_override_connection(tmp_path, text, secret, rotate):
+    [agent] = load_config(write(tmp_path, text)).extra_identities
+    assert (agent.secret, agent.rotate_secret) == (secret, rotate)
+
+
+@pytest.mark.parametrize('text,error', [
+    ('[identity]\nname = "agent"\naccount = 1\n', r'\[\[identity\]\] table'),
+    ('[identity]\n', r'\[\[identity\]\] table'),
+    ('[extra_identities]\nname = "agent"\n', r'unknown section \[extra_identities\]'),
+    ('identity = [1]\n', r'\[\[identity\]\] table'),
+    ('[[identity]]\naccount = 1\n', 'needs name'),
+    ('[[identity]]\nname = "agent"\n', 'needs account'),
+    (AGENT + 'colour = "red"\n', 'unknown key identity.colour'),
+    ('[[identity]]\nname = "agent"\naccount = "1"\n', 'identity.account must be an integer'),
+    ('[[identity]]\nname = 1\naccount = 1\n', 'identity.name must be a string'),
+    (AGENT + 'allowed_kinds = ["1"]\n', 'identity.allowed_kinds must be a list of integers'),
+    (AGENT + 'policy = "some"\n', 'identity agent: policy must be one of'),
+    (AGENT + 'secret = 1\n', 'identity.secret must be a string'),
+    (AGENT + 'rotate_secret = 1\n', 'identity.rotate_secret must be true or false'),
+    (AGENT + 'secret = "mine"\nrotate_secret = true\n',
+     'identity agent: rotate_secret needs an empty secret'),
+    ('[connection]\nsecret = "same"\n' + AGENT + 'secret = "same"\n',
+     'identity agent: secret is already connection.secret'),
+    (AGENT + 'secret = "same"\n[[identity]]\nname = "bot"\naccount = 2\nsecret = "same"\n',
+     'identity bot: secret is already the secret of identity agent'),
+    ('[[identity]]\nname = "Agent"\naccount = 1\n', 'up to 32 lowercase'),
+    ('[[identity]]\nname = "../agent"\naccount = 1\n', 'up to 32 lowercase'),
+    ('[[identity]]\nname = ""\naccount = 1\n', 'up to 32 lowercase'),
+    (f'[[identity]]\nname = "{"a" * 33}"\naccount = 1\n', 'up to 32 lowercase'),
+    ('[[identity]]\nname = "default"\naccount = 1\n', "not 'default'"),
+    ('[[identity]]\nname = "agent"\naccount = -1\n', 'account must be 0 to 2147483647'),
+    ('[[identity]]\nname = "agent"\naccount = 2147483648\n', 'account must be 0 to 2147483647'),
+    (AGENT + AGENT, 'two identities are named agent'),
+    (AGENT + '[[identity]]\nname = "bot"\naccount = 1\n',
+     "identity bot: m/44'/1237'/1'/0/0 is already the key path of another identity"),
+    ('[keycard]\nkey_path = "m/44\'/1237\'/0\'/0/0"\n[[identity]]\nname = "agent"\naccount = 0\n',
+     "identity agent: m/44'/1237'/0'/0/0 is already the key path"),
+    ('[keycard]\nkey_path = "m/44\'/1237\'/00\'/0/0"\n[[identity]]\nname = "agent"\naccount = 0\n',
+     'is already the key path'),
+])
+def test_bad_identities_are_refused(tmp_path, text, error):
+    with pytest.raises(ValueError, match=error):
+        load_config(write(tmp_path, text))
+
+
+def test_names_may_hold_digits_dashes_and_underscores(tmp_path):
+    cfg = load_config(write(tmp_path, f'[[identity]]\nname = "a-1_{"b" * 28}"\naccount = 0\n'
+                            '[[identity]]\nname = "x"\naccount = 2147483647\n'))
+    assert [i.key_path for i in cfg.extra_identities] == ["m/44'/1237'/0'/0/0",
+                                                          "m/44'/1237'/2147483647'/0/0"]
+
+
+def test_an_identity_s_own_policy_wins_over_its_kinds(tmp_path):
+    [agent] = load_config(write(tmp_path, AGENT + 'policy = "all"\nallowed_kinds = [1]\n')
+                          ).extra_identities
+    assert (agent.signing.policy, agent.signing.allowed_kinds) == ('all', [1])

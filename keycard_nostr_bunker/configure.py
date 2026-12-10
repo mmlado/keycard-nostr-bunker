@@ -63,7 +63,9 @@ def setup(path: Path, ask: Ask = input, secret: Ask = getpass.getpass,
 def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
     existing = tomllib.loads(path.read_text()) if path.exists() else {}
     current = load_config(path) if path.exists() else Config()
-    values = {section: dict(keys) for section, keys in existing.items()}
+    # The template has no place for a list of tables.
+    identities = existing.get('identity', [])
+    values = {section: dict(keys) for section, keys in existing.items() if section != 'identity'}
     connection = values.setdefault('connection', {})
     # The template rotates the secret, which a secret fixed in the old config cannot do.
     if connection.get('secret') and 'rotate_secret' not in connection:
@@ -78,7 +80,7 @@ def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
         ask, 'Ask before admitting a new client?', current.connection.approve_clients)
     pin = _pin(ask, secret, say, stored_pin_file(path))
 
-    text = render(values)
+    text = render(values) + ''.join(_identity_table(entry) for entry in identities)
     candidate = path.with_name(path.name + '.new')
     write_private(candidate, text)
     try:
@@ -95,6 +97,11 @@ def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
     if pin:
         stored = store_pin(path, pin)
         say(f'Wrote the PIN to {stored}, for `keycard-nostr-bunker service install`')
+
+
+def _identity_table(entry: dict[str, Any]) -> str:
+    lines = ''.join(f'{key} = {_toml(value)}\n' for key, value in entry.items())
+    return f'\n[[identity]]\n{lines}'
 
 
 def _relays(ask: Ask, say: Say, default: list[str]) -> list[str]:

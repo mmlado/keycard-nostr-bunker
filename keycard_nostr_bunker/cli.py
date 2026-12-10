@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import functools
 import logging
 import os
 import select
@@ -15,10 +16,10 @@ from typing import Any, Callable
 from . import __version__, service
 from .admission import CONFIG, Admission, AdmissionError, Approver, ClientRecord, defer
 from .card import CardError, CardIdentity, CardSession, list_readers
-from .config import Config, load_config
+from .config import DEFAULT_IDENTITY, Config, load_config
 from .configure import SetupCancelled, setup, write_template
-from .identity import Identity
-from .nip46 import Bunker
+from .identity import Identity, identities, named
+from .nip46 import Bunker, Router
 from .perms import Permissions
 from .pin import CardPin, service_pin_problem
 from .relay import OnRequest, Relay, RelayConn, RelayFactory, RelayPool
@@ -48,12 +49,18 @@ def warn_if_open(state: StateDir) -> None:
                     'chmod 700 %s', state.path, state.path)
 
 
-def show_url(url: str, reason: str, say: Callable[[str], None] = print) -> None:
+def show_url(identity: Identity, url: str, reason: str,
+             say: Callable[[str], None] = print) -> None:
     """Print the URL on a terminal only; it carries the secret and logs persist."""
     if sys.stdout.isatty():
-        say(f'\n{url}\n')
+        say(f'\n{identity.tag.strip()}\n{url}\n' if identity.label else f'\n{url}\n')
     else:
-        log.info('%s; run "keycard-nostr-bunker url" to show the bunker URL', reason)
+        log.info('%s%s; run "keycard-nostr-bunker url%s" to show the bunker URL',
+                 identity.tag, reason, _choose(identity))
+
+
+def _choose(identity: Identity) -> str:
+    return f' --identity {identity.label}' if identity.label else ''
 
 
 class EscapingFormatter(logging.Formatter):
@@ -99,14 +106,14 @@ class TerminalApprover:
             else:
                 print(text, flush=True)
 
-    def __call__(self, client: str, perms: Permissions) -> bool | None:
+    def __call__(self, client: str, perms: Permissions, label: str = '') -> bool | None:
         if not self._busy.acquire(blocking=False):
             return None
         try:
             with self._out:
                 self._prompting = True
             try:
-                return self._ask(client, perms)
+                return self._ask(client, perms, label)
             finally:
                 with self._out:
                     self._prompting = False
@@ -116,14 +123,15 @@ class TerminalApprover:
         finally:
             self._busy.release()
 
-    def _ask(self, client: str, perms: Permissions) -> bool:
+    def _ask(self, client: str, perms: Permissions, label: str) -> bool:
         code = client[:4]
         fd = sys.stdin.fileno()
         try:
             termios.tcflush(fd, termios.TCIFLUSH)
         except (termios.error, OSError):
             pass
-        print(f'\nClient {client} asks to connect.\nIt requests: {perms.describe()}\n'
+        to = f' to identity {label}' if label else ''
+        print(f'\nClient {client} asks to connect{to}.\nIt requests: {perms.describe()}\n'
               f'Type {code} to approve, anything else to refuse: ', end='', flush=True)
         ready, _, _ = select.select([sys.stdin], [], [], self._timeout)
         if not ready:
@@ -176,53 +184,90 @@ def _row(record: ClientRecord) -> str:
     return f'{record.pubkey}  {when}{via}  requested: {record.perms.describe()}'
 
 
-def manage_clients(cfg: Config, action: str, pubkey: str | None) -> int:
-    identity = Identity(cfg)
-    admission = identity.admission()
+def manage_clients(cfg: Config, action: str, pubkey: str | None, name: str | None) -> int:
+    try:
+        every = identities(cfg) if name is None else [named(cfg, name)]
+    except ValueError as e:
+        log.error('%s', e)
+        return 1
     match action:
         case 'list':
-            rows = [_row(record) for record in admission.clients()]
-            print('\n'.join(rows) if rows else 'No admitted clients')
+            _rows(cfg, every, Admission.clients, 'No admitted clients')
         case 'pending':
-            rows = [_row(record) for record in admission.pending()]
-            print('\n'.join(rows) if rows else 'No clients waiting for approval')
+            _rows(cfg, every, Admission.pending, 'No clients waiting for approval')
         case 'approve':
             assert pubkey
-            try:
-                record = admission.approve(pubkey)
-            except AdmissionError as e:
-                print(e)
+            holder = _holder(every, pubkey, lambda admission: any(
+                record.pubkey == pubkey for record in admission.pending()))
+            if holder is None:
                 return 1
-            print(f'Approved {pubkey}, requested: {record.perms.describe()}')
+            try:
+                record = holder.admission().approve(pubkey)
+            except AdmissionError as e:
+                print(f'{holder.tag}{e}')
+                return 1
+            print(f'{holder.tag}Approved {pubkey}, requested: {record.perms.describe()}')
         case 'revoke':
             assert pubkey
-            return revoke(identity, admission, pubkey)
+            holder = _holder(every, pubkey, lambda admission: admission.known(pubkey))
+            if holder is None:
+                return 1
+            return revoke(holder, holder.admission(), pubkey)
     return 0
 
 
+def _rows(cfg: Config, every: list[Identity],
+          records: Callable[[Admission], list[ClientRecord]], empty: str) -> None:
+    width = max(len(identity.label) for identity in identities(cfg))
+    rows = []
+    for identity in every:
+        column = f'{identity.label:<{width}}  ' if identity.label else ''
+        rows += [column + _row(record) for record in records(identity.admission())]
+    print('\n'.join(rows) if rows else empty)
+
+
+def _holder(every: list[Identity], pubkey: str,
+            holds: Callable[[Admission], bool]) -> Identity | None:
+    """The one identity that holds the client, else the first; None if several do."""
+    if len(every) == 1:
+        return every[0]
+    holders = [identity for identity in every if holds(identity.admission())]
+    if len(holders) > 1:
+        print(f'{pubkey} is a client of identities {", ".join(i.name for i in holders)}; '
+              'choose one with --identity')
+        return None
+    return holders[0] if holders else every[0]
+
+
 def revoke(identity: Identity, admission: Admission, pubkey: str) -> int:
+    tag = identity.tag
     result = admission.revoke(pubkey)
     if result.removed:
-        print(f'Revoked {pubkey}')
+        print(f'{tag}Revoked {pubkey}')
     if result.dropped_pending:
-        print(f'Dropped the pending request from {pubkey}')
+        print(f'{tag}Dropped the pending request from {pubkey}')
     if result.in_config:
-        print(f'{pubkey} is in connection.authorized_clients; remove it there and restart '
+        print(f'{tag}{pubkey} is in connection.authorized_clients; remove it there and restart '
               'the bunker')
     if not (result.removed or result.dropped_pending or result.in_config):
-        print(f'{pubkey} was not an admitted client')
+        print(f'{tag}{pubkey} was not an admitted client')
     if result.secret_fixed:
-        log.warning('connection.secret is fixed in the config; change it there, '
-                    'or the revoked client can connect again')
+        setting = 'connection.secret' if identity.name == DEFAULT_IDENTITY else 'identity.secret'
+        log.warning('%s%s is fixed in the config; change it there, '
+                    'or the revoked client can connect again', tag, setting)
     if result.rotated:
-        print('Secret rotated; the running bunker uses the new one at once.')
+        print(f'{tag}Secret rotated; the running bunker uses the new one at once.')
         if identity.bunker_key() is not None:
             print(identity.url(admission))
     return 1 if result.in_config else 0
 
 
-def show_url_command(cfg: Config) -> int:
-    identity = Identity(cfg)
+def show_url_command(cfg: Config, name: str | None) -> int:
+    try:
+        identity = named(cfg, name or DEFAULT_IDENTITY)
+    except ValueError as e:
+        log.error('%s', e)
+        return 1
     if identity.bunker_key() is None:
         log.error('%s does not exist yet; run the bunker once first', identity.state.signer_key)
         return 1
@@ -231,23 +276,46 @@ def show_url_command(cfg: Config) -> int:
 
 
 def open_card(cfg: Config, config_path: Path,
-              identity: Identity) -> tuple[CardSession, CardIdentity]:
-    pin = CardPin.resolve(cfg.keycard.pin, config_path, identity.state)
+              every: list[Identity]) -> tuple[CardSession, list[CardIdentity]]:
+    """One card session for every identity; the PIN record stays with the default identity."""
+    pin = CardPin.resolve(cfg.keycard.pin, config_path, Identity(cfg).state)
     session = CardSession(cfg.keycard, pin)
-    user = session.add_identity(cfg.keycard.key_path, identity.state.user_pubkey)
+    users = [session.add_identity(identity.key_path, identity.state.user_pubkey, identity.label)
+             for identity in every]
     session.start()
     if session.refused:
         log.error('Keycard: refused: %s', session.refused)
     elif not session.present and not session.held_elsewhere:
         log.warning('Keycard: not present, waiting for it')
-    return session, user
+    return session, users
 
 
-async def run(cfg: Config, identity: Identity, user: Signer,
+def _bunker(identity: Identity, user: Signer, approver: Approver | None,
+            say: Callable[[str], None], replay: ReplayWindow) -> Bunker:
+    if isinstance(approver, TerminalApprover) and identity.label:
+        approver = functools.partial(approver, label=identity.label)
+
+    def rotated() -> None:
+        show_url(identity, identity.url(admission), 'Secret rotated', say)
+
+    admission = identity.admission(approver, on_rotate=rotated)
+    log.info('%sAdmitted clients: %d', identity.tag, len(admission.clients()))
+    waiting = len(admission.pending())
+    if approver is None and waiting:
+        log.warning('%sClients waiting for approval: %d; with approve_clients off they need a '
+                    'current URL, or keycard-nostr-bunker clients approve <pubkey>%s',
+                    identity.tag, waiting, _choose(identity))
+    return Bunker(identity.make_bunker_key(), user, identity.signing, admission, replay,
+                  identity.label)
+
+
+async def run(cfg: Config, served: list[tuple[Identity, Signer]],
               relay_factory: RelayFactory | None = None,
               stop: asyncio.Event | None = None) -> None:
-    """Serve requests until stop is set; without a stop event, until SIGINT or SIGTERM."""
-    transport = identity.make_bunker_key()
+    """Serve requests until stop is set; without a stop event, until SIGINT or SIGTERM.
+
+    served pairs each identity with the key that signs for it.
+    """
     approver: Approver | None = None
     if cfg.connection.approve_clients:
         interactive = sys.stdin.isatty()
@@ -256,23 +324,16 @@ async def run(cfg: Config, identity: Identity, user: Signer,
         log.info('New clients need approval: %s', how)
 
     say = approver.announce if isinstance(approver, TerminalApprover) else print
-
-    def rotated() -> None:
-        show_url(identity.url(admission), 'Secret rotated', say)
-
-    admission = identity.admission(approver, on_rotate=rotated)
-    log.info('Admitted clients: %d', len(admission.clients()))
-    waiting = len(admission.pending())
-    if approver is None and waiting:
-        log.warning('Clients waiting for approval: %d; with approve_clients off they need a '
-                    'current URL, or keycard-nostr-bunker clients approve <pubkey>', waiting)
-    replay = ReplayWindow(identity.state.seen)
-    bunker = Bunker(transport, user, cfg.signing, admission, replay)
+    # One window for all: it goes by event id, which no two identities share.
+    replay = ReplayWindow(Identity(cfg).state.seen)
+    bunkers = [(identity, _bunker(identity, user, approver, say, replay))
+               for identity, user in served]
+    router = Router([bunker for _, bunker in bunkers])
 
     def connect_relay(url: str, on_request: OnRequest) -> Relay:
-        return RelayConn(url, transport.pubkey.hex(), replay.since, on_request)
+        return RelayConn(url, router.bunker_keys, replay.since, on_request)
 
-    pool = RelayPool(cfg.relay.urls, bunker.handle, relay_factory or connect_relay)
+    pool = RelayPool(cfg.relay.urls, router.handle, relay_factory or connect_relay)
     if stop is None:
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -280,7 +341,8 @@ async def run(cfg: Config, identity: Identity, user: Signer,
             loop.add_signal_handler(sig, stop.set)
     pool.start()
 
-    show_url(identity.url(admission), 'Bunker ready')
+    for identity, bunker in bunkers:
+        show_url(identity, identity.url(bunker.admission), 'Bunker ready')
     try:
         await stop.wait()
     finally:
@@ -307,7 +369,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser('init', parents=[common],
                         help='write the config by answering a few questions')
-    commands.add_parser('url', parents=[common],
+    chosen = argparse.ArgumentParser(add_help=False)
+    chosen.add_argument('--identity', metavar='NAME', default=argparse.SUPPRESS,
+                        help='the identity, by its name in the config')
+
+    commands.add_parser('url', parents=[common, chosen],
                         help='print the bunker:// URL, secret included, without starting')
     commands.add_parser('readers', parents=[common], help='list PC/SC readers')
 
@@ -319,11 +385,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     clients = commands.add_parser('clients', parents=[common], help='admitted clients')
     actions = clients.add_subparsers(dest='action', metavar='action', required=True)
-    actions.add_parser('list', parents=[common], help='list admitted clients')
-    actions.add_parser('pending', parents=[common], help='list clients waiting for approval')
+    actions.add_parser('list', parents=[common, chosen], help='list admitted clients')
+    actions.add_parser('pending', parents=[common, chosen],
+                       help='list clients waiting for approval')
     for name, text in (('approve', 'admit a client waiting for approval'),
                        ('revoke', 'remove an admitted client and rotate the secret')):
-        sub = actions.add_parser(name, parents=[common], help=text)
+        sub = actions.add_parser(name, parents=[common, chosen], help=text)
         sub.add_argument('pubkey', type=pubkey_arg, help='64 hex characters, as shown in the log')
     return parser
 
@@ -372,10 +439,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if command == 'service':
         return install_service(cfg, config_path)
+    name = getattr(args, 'identity', None)
     if command == 'clients':
-        return manage_clients(cfg, args.action, getattr(args, 'pubkey', None))
+        return manage_clients(cfg, args.action, getattr(args, 'pubkey', None), name)
     if command == 'url':
-        return show_url_command(cfg)
+        return show_url_command(cfg, name)
     return run_bunker(cfg, config_path, getattr(args, 'no_card', False))
 
 
@@ -410,35 +478,52 @@ def first_run(path: Path) -> bool:
 
 
 def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
-    identity = Identity(cfg)
+    every = identities(cfg)
     log.info('Config: %s', config_path.resolve())
-    log.info('State: %s', identity.state.path)
+    for identity in every:
+        log.info('%sState: %s', identity.tag, identity.state.path)
     if not cfg.relay.urls:
         log.error('No relay URLs configured')
         return 1
 
-    log.info('Bunker pubkey: %s', identity.make_bunker_key().pubkey.hex())
-    warn_if_open(identity.state)
+    seen: dict[bytes, Identity] = {}
+    for identity in every:
+        key = identity.make_bunker_key()
+        log.info('%sBunker pubkey: %s', identity.tag, key.pubkey.hex())
+        warn_if_open(identity.state)
+        if key.pubkey in seen:
+            # Requests to either URL would reach one identity's key.
+            log.error('%s and %s are the same bunker key, so one was copied; delete the copy '
+                      'with the secret, clients and pending next to it',
+                      seen[key.pubkey].state.signer_key, identity.state.signer_key)
+            return 1
+        seen[key.pubkey] = identity
 
     session: CardSession | None = None
+    users: list[Signer]
     if no_card:
         # Not the bunker key, or a client allowed to decrypt could read other clients' traffic.
-        user: Signer = SoftwareSigner.generate()
-        log.warning('No card: signing with a throwaway key made for this run')
+        users = [SoftwareSigner.generate() for _ in every]
+        log.warning('No card: signing with a throwaway key made for this run'
+                    if len(every) == 1 else
+                    'No card: signing with throwaway keys made for this run, one per identity')
     else:
         try:
-            session, user = open_card(cfg, config_path, identity)
+            session, cards = open_card(cfg, config_path, every)
         except CardError as e:
             log.error('Keycard: %s', e)
             return 1
+        users = list(cards)
     try:
-        try:
-            log.info('User pubkey: %s', user.pubkey.hex())
-        except SignerUnavailable:
-            log.info('User pubkey: unknown until the bunker opens the Keycard')
-        log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
-                 else f'allowed_kinds {cfg.signing.allowed_kinds}')
-        asyncio.run(run(cfg, identity, user))
+        for identity, user in zip(every, users):
+            try:
+                log.info('%sUser pubkey: %s', identity.tag, user.pubkey.hex())
+            except SignerUnavailable:
+                log.info('%sUser pubkey: unknown until the bunker opens the Keycard', identity.tag)
+            signing = identity.signing
+            log.info('%sSigning policy: %s', identity.tag, signing.policy
+                     if signing.policy == 'all' else f'allowed_kinds {signing.allowed_kinds}')
+        asyncio.run(run(cfg, list(zip(every, users))))
     finally:
         if session is not None:
             session.stop()

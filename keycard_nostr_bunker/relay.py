@@ -37,18 +37,19 @@ RelayFactory = Callable[[str, OnRequest], Relay]
 class RelayConn:
     """The connection to one relay: it speaks the relay protocol and passes on request events.
 
-    since gives the oldest created_at worth asking the relay for. on_request gets each
-    request event with this relay's URL, and is awaited before the next message is read.
-    The connection reconnects, and subscribes again, on its own.
+    pubkeys are the bunker keys whose request events it asks for. since gives the oldest
+    created_at worth asking the relay for. on_request gets each request event with this
+    relay's URL, and is awaited before the next message is read. The connection
+    reconnects, and subscribes again, on its own.
     """
 
-    def __init__(self, url: str, pubkey_hex: str, since: Callable[[], int],
+    def __init__(self, url: str, pubkeys: list[str], since: Callable[[], int],
                  on_request: OnRequest, *,
                  reconnect_min: float = RECONNECT_MIN, reconnect_max: float = RECONNECT_MAX,
                  resubscribe_min: float = RESUBSCRIBE_MIN,
                  resubscribe_max: float = RESUBSCRIBE_MAX):
         self.url = url
-        self._pubkey = pubkey_hex
+        self._pubkeys = pubkeys
         self._since = since
         self._on_request = on_request
         self._reconnect_min = reconnect_min
@@ -111,7 +112,7 @@ class RelayConn:
 
     async def _subscribe(self) -> None:
         await self._send(['REQ', SUBSCRIPTION_ID,
-                          {'kinds': [24133], '#p': [self._pubkey], 'since': self._since()}])
+                          {'kinds': [24133], '#p': self._pubkeys, 'since': self._since()}])
 
     async def _dispatch(self, raw: str | bytes) -> None:
         try:

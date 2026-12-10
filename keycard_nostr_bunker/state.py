@@ -23,6 +23,10 @@ class StateDir:
         key = Path(signer_key)
         return cls(key.parent, key.name)
 
+    def identity(self, name: str) -> 'StateDir':
+        """The state directory of the identity with this name, inside this one."""
+        return StateDir(self.path / 'identities' / name)
+
     @property
     def secret(self) -> Path:
         return self.path / 'secret'
@@ -59,9 +63,17 @@ class StateDir:
         return self.path.is_dir() and bool(os.stat(self.path).st_mode & 0o077)
 
 
+def make_private_dir(path: Path) -> None:
+    """Create path and each missing parent with mode 0700."""
+    if path.is_dir() or path.parent == path:
+        return
+    make_private_dir(path.parent)
+    path.mkdir(mode=DIR_MODE, exist_ok=True)
+
+
 def write_private(path: Path, text: str) -> None:
     """Write a file readable only by the owner, atomically."""
-    path.parent.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+    make_private_dir(path.parent)
     tmp = path.with_name(path.name + '.tmp')
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
     with os.fdopen(fd, 'w') as f:

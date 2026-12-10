@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- One bunker serves several identities from one card. Each `[[identity]]` table in the config adds one, at a NIP-06 account number, with its own bunker key, URL, clients and optionally its own signing policy and secret; `url`, `clients list`, `pending`, `approve` and `revoke` take `--identity`. The identity at `keycard.key_path` keeps its bunker key, state and npub (#35)
+
 ### Security
 
 - `pin.rejected` no longer holds a hash of the refused PIN, which could be brute-forced offline from the state directory. It holds the card's key UID and where the PIN came from; a record in the old format is deleted at start (#17)
@@ -15,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A request event is served only when one of its `p` tags names a bunker key; before, every event a relay sent was tried
+- A directory the bunker creates for its state is mode 0700 also when it is a parent of the state directory
 - The bunker opens the card in exclusive mode, so no other program can use the card while the bunker has it open. While another program holds the card, the log says so, clients get `Keycard in use by another program`, and the bunker opens the card once it is free
 - keycard 0.6.0 or later is required, and with it pyscard 2.0.8 or later
 - After a refused PIN, the bunker tries again once the config or the `pin` file next to it changes. A PIN from `KEYCARD_NOSTR_BUNKER_PIN` is tried again only after `pin.rejected` is deleted, and a typed PIN is always tried (#17)

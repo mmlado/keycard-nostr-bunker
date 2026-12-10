@@ -17,7 +17,7 @@ Nostr client ──NIP-46──▶ relay ──NIP-46──▶ keycard-nostr-bun
 
 ## Three keys
 
-- **Your identity** is the key on the card at `key_path`. The bunker never has it. It learns the public key from the card and remembers it in `user.pubkey`, together with the card's key UID, so another card is refused before any PIN is sent.
+- **Your identity** is the key on the card at `key_path`. The bunker never has it. It learns the public key from the card and remembers it in `user.pubkey`, together with the card's key UID, so another card is refused before any PIN is sent. One bunker can serve more identities from the same card, see [Several identities](#several-identities).
 - **The bunker key** in `signer.key` is a software key used only for the NIP-46 transport. Clients address it; it signs replies. It never signs anything as you.
 - **A client** is whatever keypair the Nostr app generated for itself. The bunker knows it only as a pubkey and admits it by the secret in the bunker URL, see below.
 
@@ -126,6 +126,9 @@ The file is commented, and the rest is set by editing it. The loader is strict: 
 | | `rotate_secret` | Replace the secret once a client has used it, so a URL serves one client; on unless `secret` is set |
 | | `approve_clients` | Ask before admitting a client |
 | | `authorized_clients` | Client pubkeys admitted without the secret |
+| `[[identity]]` | `name`, `account` | One more identity: the key at NIP-06 account `account`, see below |
+| | `policy`, `allowed_kinds` | What this identity signs; `[signing]` when left out |
+| | `secret`, `rotate_secret` | This identity's own secret and rotation, as in `[connection]`; with neither, a generated secret that rotates when `[connection]`'s does |
 
 The key path decides the public key. The default is the EIP-1581 subtree, which the Nim predecessor used, so existing users keep their npub. `m/44'/1237'/0'/0/0` gives the same npub as any NIP-06 wallet seeded from the same mnemonic.
 
@@ -143,6 +146,32 @@ Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 d
 | `seen` | ids of recent requests from known clients, so a restart does not serve them twice |
 | `user.pubkey` | your public key and the card's key UID |
 | `pin.rejected` | one line for each card that refused the PIN: its key UID and where the PIN came from, nothing derived from the PIN; a card's line is removed when its PIN verifies |
+
+Each identity from an `[[identity]]` table has a directory of its own, `identities/<name>/`, with its own `signer.key`, `secret`, `clients`, `pending`, `admission.lock` and `user.pubkey`. `seen` and `pin.rejected` stay one each, in the default identity's directory.
+
+### Several identities
+
+One bunker can serve more than one Nostr identity from the same card, for example yours and one for an agent. Each further identity is an `[[identity]]` table in the config:
+
+```toml
+[[identity]]
+name = "agent"
+account = 1
+policy = "allowed_kinds"
+allowed_kinds = [1, 7]
+```
+
+- The identity is the key at NIP-06 account number `account`, `m/44'/1237'/<account>'/0/0`, the npub a NIP-06 wallet gives for that account of the same mnemonic. Other key paths are not accepted here, and neither is an account whose path is already `keycard.key_path`.
+- The identity at `keycard.key_path` is named `default` and stays as it was: the same bunker key, URL, clients and npub.
+- Each identity has its own bunker key, bunker URL, secret, clients and pending list. A client is connected to the identity whose URL it was given, and its requests reach that identity's key only. An app that should use two identities connects twice, once with each URL.
+- `policy` and `allowed_kinds` decide what the identity signs. With neither, it signs as `[signing]` says. `allowed_kinds` alone limits it to those kinds, even under `[signing] policy = "all"`; `policy` alone takes the kinds from `[signing]`.
+- `secret` and `rotate_secret` work as in `[connection]`, for this identity only: a `secret` of its own is used as written and does not rotate, and no two identities may share one. Without `secret` the identity's secret is generated, and without `rotate_secret` it then rotates when `[connection]`'s does, so not when `connection.secret` is set; `rotate_secret = true` turns rotation on for it. `approve_clients` holds for every identity, `connection.secret` and `authorized_clients` for the default identity only.
+- `keycard-nostr-bunker url --identity agent` prints that identity's URL. `clients list` and `clients pending` show which identity each client belongs to, and `clients approve` and `revoke` ask for `--identity` when a pubkey is a client of more than one. In the log, lines about one identity's clients and requests start with its name in brackets, and a card refusal names the identity in its advice.
+- The PIN is verified once for all of them, and a card is refused when the key at any identity's path is not the remembered one.
+- A name is up to 32 lowercase letters, digits, `-` and `_`. Renaming an identity gives it a new bunker key and URL, so its clients connect again. Changing its `account` under the same name gets the card refused until you delete `identities/<name>/user.pubkey`.
+- Versions of the bunker before identities refuse a config with an `[[identity]]` table.
+
+Nobody reading a relay can tell that the identities share a bunker from their bunker keys. The relay's operator can, since one connection asks for all of them.
 
 ## Running
 
@@ -178,11 +207,11 @@ Paste the `bunker://` URL into the client's remote signer field. The URL carries
 | `keycard-nostr-bunker` or `keycard-nostr-bunker run` | start the bunker; the first run writes the config |
 | `keycard-nostr-bunker init` | set up the config by answering a few questions |
 | `keycard-nostr-bunker run --no-card` | sign with a throwaway key made at start instead of a card, to test the relay side |
-| `keycard-nostr-bunker url` | print the bunker URL, secret included, without starting anything |
+| `keycard-nostr-bunker url` | print the bunker URL, secret included, without starting anything; `--identity <name>` for another identity |
 | `keycard-nostr-bunker readers` | list PC/SC readers, for the `reader` setting |
 | `keycard-nostr-bunker service install` / `uninstall` | systemd user service, see below |
-| `keycard-nostr-bunker clients list` / `pending` | admitted clients, clients waiting for approval |
-| `keycard-nostr-bunker clients approve <pubkey>` / `revoke <pubkey>` | admit or remove a client |
+| `keycard-nostr-bunker clients list` / `pending` | admitted clients, clients waiting for approval; `--identity <name>` for one identity's |
+| `keycard-nostr-bunker clients approve <pubkey>` / `revoke <pubkey>` | admit or remove a client; `--identity <name>` when it is a client of several |
 
 `-v` turns on debug logging.
 
@@ -200,13 +229,13 @@ To admit a client whose pubkey you already know, without any URL, list it in `co
 
 For a desktop, `approve_clients` with the prompt is the comfortable choice. For a headless service, the rotating secret keeps a used URL harmless and `clients approve` over SSH works when you need it.
 
-A client can also say what it needs. NIP-46 lets `connect` carry a permission list such as `sign_event:1,nip44_encrypt`. The bunker stores it with the client and shows it in the approval prompt, `clients pending` and `clients list`, but does not hold the client to it: clients list only what they want pre-approved and expect the rest to work too. Coracle, for one, asks for no `sign_event:1` and still posts notes. What the card signs is decided by `[signing]` alone, the same for every admitted client.
+A client can also say what it needs. NIP-46 lets `connect` carry a permission list such as `sign_event:1,nip44_encrypt`. The bunker stores it with the client and shows it in the approval prompt, `clients pending` and `clients list`, but does not hold the client to it: clients list only what they want pre-approved and expect the rest to work too. Coracle, for one, asks for no `sign_event:1` and still posts notes. What the card signs is decided by `[signing]`, or for an identity from an `[[identity]]` table by its own `policy` and `allowed_kinds`, the same for every client of that identity.
 
-What an admitted client can do is also bounded by `signing`: with `policy = "allowed_kinds"` the bunker signs only those kinds, and a rejected request says so in the log and to the client (`kind 7 is not in signing.allowed_kinds`). Encryption and decryption requests are not filtered.
+What an admitted client can do is also bounded by `signing`: with `policy = "allowed_kinds"` the bunker signs only those kinds, and a rejected request says so in the log and to the client (`kind 7 is not in signing.allowed_kinds`, or `allowed_kinds` for an identity from an `[[identity]]` table). Encryption and decryption requests are not filtered.
 
 ### Running without the card
 
-The bunker starts whether or not the card is inserted and watches the readers. While the card is out, `connect`, `ping` and `get_public_key` work, the last one from the public key remembered in `user.pubkey`, and signing and ECDH requests get the error `Keycard not present`. Insert the card and the session opens; remove it and the session closes, together with any cached ECDH secrets. If pcscd stops or restarts, the session closes the same way and the card is opened again once pcscd is back. A card whose key UID is not the remembered one is refused before any PIN is sent, so the identity cannot change under a running bunker. Delete `user.pubkey` after changing `key_path` or loading a new key.
+The bunker starts whether or not the card is inserted and watches the readers. While the card is out, `connect`, `ping` and `get_public_key` work, the last one from the public key remembered in `user.pubkey`, and signing and ECDH requests get the error `Keycard not present`. Insert the card and the session opens; remove it and the session closes, together with any cached ECDH secrets. If pcscd stops or restarts, the session closes the same way and the card is opened again once pcscd is back. A card whose key UID is not the remembered one is refused before any PIN is sent, so the identity cannot change under a running bunker. Delete `user.pubkey` after changing `key_path`. After loading a new key, delete the `user.pubkey` of every identity; the log names each one.
 
 The bunker opens the card in exclusive mode: while the bunker has the card open, no other program can use it, so stop the bunker before using the card with keycard-cli or a wallet. A card the bunker refuses is not kept open. If another program holds the card when the bunker wants it, the log says that the card is in use by another program, clients get `Keycard in use by another program`, and the bunker opens the card once it is free. A wrong PIN is tried once: `pin.rejected` remembers the refusal across restarts, and the bunker tries again only once the PIN's source changes, that is the config or the `pin` file next to it is edited, or after you delete `pin.rejected`. A PIN from `KEYCARD_NOSTR_BUNKER_PIN` is tried again only after the delete, and a PIN typed at the prompt is always tried. When the card reports a single attempt left, the bunker does not spend it, and a blocked PIN needs the PUK. A refused card shows up in the log with the reason, and clients get `Keycard refused: ...`. For an error the bunker did not expect, clients get `Keycard refused: unexpected error; see the bunker's log` and the detail is in the log only.
 

@@ -85,14 +85,18 @@ class _OpenCard:
 
 
 class CardIdentity:
-    """The key at one key path on the card, served through the card session."""
+    """The key at one key path on the card, served through the card session.
 
-    def __init__(self, session: 'CardSession', key_path: str, pubkey_file: Path):
+    label, when given, goes into the log's advice for this identity; clients never see it.
+    """
+
+    def __init__(self, session: 'CardSession', key_path: str, pubkey_file: Path, label: str = ''):
         self._session = session
         self.key_path = key_path
         self.pubkey_file = pubkey_file
+        self._label = label
         self._pubkey: bytes | None = None
-        self.key_uid: bytes | None = None
+        self._key_uid: bytes | None = None
         self._load()
 
     @property
@@ -107,15 +111,21 @@ class CardIdentity:
     def ecdh(self, peer_pubkey: bytes) -> bytes:
         return self._session.ecdh(self.key_path, peer_pubkey)
 
+    def from_other_card(self, key_uid: bytes) -> bool:
+        """Whether this identity remembers a card with another key UID."""
+        return self._key_uid is not None and key_uid != self._key_uid
+
     def check(self, pubkey: bytes) -> None:
         if self._pubkey is not None and pubkey != self._pubkey:
+            changed = (f'after changing the account or key path of identity {self._label} '
+                       f'({self.key_path})' if self._label
+                       else f'after changing key_path ({self.key_path})')
             raise CardError('the key on the card is not the known user key',
-                            f'after changing key_path ({self.key_path}), '
-                            f'delete {self.pubkey_file}')
+                            f'{changed}, delete {self.pubkey_file}')
 
     def remember(self, pubkey: bytes, key_uid: bytes) -> None:
-        if self._pubkey is None or self.key_uid is None:
-            self._pubkey, self.key_uid = pubkey, key_uid
+        if self._pubkey is None or self._key_uid is None:
+            self._pubkey, self._key_uid = pubkey, key_uid
             write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
 
     def _load(self) -> None:
@@ -125,7 +135,7 @@ class CardIdentity:
         if lines:
             self._pubkey = bytes.fromhex(lines[0])
         if len(lines) > 1:
-            self.key_uid = bytes.fromhex(lines[1])
+            self._key_uid = bytes.fromhex(lines[1])
 
 
 class CardSession:
@@ -148,7 +158,7 @@ class CardSession:
         self._held: dict[str, float] = {}
         self.refused: str | None = None
 
-    def add_identity(self, key_path: str, pubkey_file: Path) -> CardIdentity:
+    def add_identity(self, key_path: str, pubkey_file: Path, label: str = '') -> CardIdentity:
         """Serve the key at key_path; it is checked each time a card is opened."""
         with self._lock:
             if self._started:
@@ -160,7 +170,7 @@ class CardSession:
             if any(other.pubkey_file.resolve() == pubkey_file.resolve()
                    for other in self._identities):
                 raise ValueError(f'{pubkey_file} is already the pubkey file of an identity')
-            identity = CardIdentity(self, key_path, pubkey_file)
+            identity = CardIdentity(self, key_path, pubkey_file, label)
             self._identities.append(identity)
             return identity
 
@@ -347,10 +357,10 @@ class CardSession:
         if not info.key_uid:
             raise CardError('card has no key loaded')
         key_uid = bytes(info.key_uid)
-        for identity in self._identities:
-            if identity.key_uid is not None and key_uid != identity.key_uid:
-                raise CardError('not the known user card (key UID differs); insert the right card',
-                                f'after loading a new key, delete {identity.pubkey_file}')
+        others = [str(i.pubkey_file) for i in self._identities if i.from_other_card(key_uid)]
+        if others:
+            raise CardError('not the known user card (key UID differs); insert the right card',
+                            f'after loading a new key, delete {", ".join(others)}')
 
         def verify(pin: str) -> bool:
             try:
