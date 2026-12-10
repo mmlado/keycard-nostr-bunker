@@ -151,8 +151,8 @@ class CardSession:
     def add_identity(self, key_path: str, pubkey_file: Path) -> CardIdentity:
         """Serve the key at key_path; it is checked each time a card is opened."""
         with self._lock:
-            if self._started or self._opened is not None:
-                raise RuntimeError('add identities before start() and while no card is open')
+            if self._started:
+                raise RuntimeError('add identities before start()')
             # One path can be spelled two ways, as with a leading zero.
             same = KeyPath(key_path).to_string()
             if any(KeyPath(other.key_path).to_string() == same for other in self._identities):
@@ -184,7 +184,7 @@ class CardSession:
         if not readers:
             log.warning('Keycard: no reader found, waiting for one')
         for reader in readers:
-            self.attach(reader)
+            self._attach(reader)
         if self._presence_factory is not None:
             self._stopping.clear()
             self._watcher = threading.Thread(target=self._watch, args=(self._presence_factory(),),
@@ -200,9 +200,12 @@ class CardSession:
             self._drop()
             self._started = False
 
-    def attach(self, reader: str) -> None:
+    def _attach(self, reader: str) -> None:
         """Open a session with the card in this reader; errors are logged."""
         with self._lock:
+            # A watcher that outlived stop()'s join must not open a card.
+            if not self._started:
+                return
             if self._cfg.reader and self._cfg.reader not in reader:
                 log.info('Keycard: ignoring reader %s', reader)
                 return
@@ -229,7 +232,7 @@ class CardSession:
                 self.refused = _refusal(reader, e)
             self._held.pop(reader, None)
 
-    def detach(self, reader: str) -> None:
+    def _detach(self, reader: str) -> None:
         with self._lock:
             self._failed.discard(reader)
             self._held.pop(reader, None)
@@ -260,9 +263,9 @@ class CardSession:
                     delay = RETRY_MIN
                     log.info('Keycard: pcscd is back')
                 for reader in present - now:
-                    self.detach(reader)
+                    self._detach(reader)
                 for reader in now - present:
-                    self.attach(reader)
+                    self._attach(reader)
                 present = now
                 self._retry_held(present)
         finally:
@@ -284,7 +287,7 @@ class CardSession:
             due = [reader for reader, at in self._held.items()
                    if reader in present and at <= time.monotonic()]
             for reader in due:
-                self.attach(reader)
+                self._attach(reader)
 
     def _pcscd_lost(self) -> None:
         """Its card handles died with it; the cards are opened again when it is back."""

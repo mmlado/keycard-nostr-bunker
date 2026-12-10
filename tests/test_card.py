@@ -120,13 +120,15 @@ class FakePresence:
         self.current = set()
         self.handled = None
         self.closed = False
+        # A hung pcscd call ignores the timeout.
+        self.hung = False
 
     def wait(self, timeout_ms):
         if self.handled is not None:
             self.handled.set()
             self.handled = None
         try:
-            event, self.handled = self.events.get(timeout=timeout_ms / 1000)
+            event, self.handled = self.events.get(timeout=None if self.hung else timeout_ms / 1000)
         except queue.Empty:
             return set(self.current)
         if isinstance(event, Exception):
@@ -206,14 +208,15 @@ def test_signs_and_ecdh_on_card(rig):
 
 
 def test_ecdh_cached_per_session(rig):
-    session, user = rig.make()
+    _, user = rig.make()
+    pcscd = rig.presences[-1]
     peer = schnorr.pubkey((11).to_bytes(32, 'big'))
     assert user.ecdh(peer) == user.ecdh(peer)
     assert len([c for c in rig.cards[0].calls if c[0] == 'ecdh']) == 1
-    session.detach(READER)
+    pcscd.feed({READER}, set())
     with pytest.raises(CardNotPresent):
         user.ecdh(peer)
-    session.attach(READER)
+    pcscd.feed({READER})
     user.ecdh(peer)
     assert len([c for c in rig.cards[1].calls if c[0] == 'ecdh']) == 1
 
@@ -291,7 +294,7 @@ def test_no_reader_at_start(rig):
     with pytest.raises(CardNotPresent, match='not present'):
         user.sign(bytes(32))
     rig.state['readers'] = [READER]
-    session.attach(READER)
+    rig.presences[-1].feed({READER})
     assert session.present and user.pubkey == schnorr.pubkey(SECKEY)
 
 
@@ -300,7 +303,7 @@ def test_empty_reader_then_insert(rig):
     session, _ = rig.make()
     assert not session.present and session.refused is None
     rig.state['card_kwargs'] = {}
-    session.attach(READER)
+    rig.presences[-1].feed({READER})
     assert session.present
 
 
@@ -413,14 +416,6 @@ def test_an_identity_cannot_be_added_once_the_session_has_started(rig, readers):
         session.add_identity(PATH2, rig.agent_file)
 
 
-def test_an_identity_cannot_be_added_while_a_card_is_open(rig):
-    session, _ = rig.make(start=False)
-    session.attach(READER)
-    assert session.present
-    with pytest.raises(RuntimeError, match='while no card is open'):
-        session.add_identity(PATH2, rig.agent_file)
-
-
 def test_a_key_path_without_an_identity_is_not_used(rig):
     rig.state['card_kwargs'] = {'keys': {PATH: SECKEY, PATH2: SECKEY2}}
     session, _ = rig.make()
@@ -466,11 +461,12 @@ def test_two_identities_cannot_share_a_key_path(rig, path):
     assert session.present and len(exports(rig.cards[0])) == 1
 
 
-def test_detach_drops_session_and_clears_refusal(rig):
+def test_only_removing_the_open_card_drops_the_session(rig):
     session, user = rig.make()
-    session.detach('Other Reader')
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER, 'Other Reader'}, {READER})
     assert session.present
-    session.detach(READER)
+    pcscd.feed(set())
     assert not session.present
     with pytest.raises(CardNotPresent):
         user.sign(bytes(32))
@@ -501,10 +497,20 @@ def test_reopen_fails_when_the_card_is_gone(rig, caplog):
     assert refusal_of_a_request(user) == 'Keycard not present'
 
 
+def test_a_watcher_that_outlives_stop_opens_no_card(rig):
+    session, _ = rig.make()
+    pcscd = rig.presences[-1]
+    pcscd.hung = True
+    pcscd.feed(set())
+    session.stop()
+    pcscd.events.put(({READER}, threading.Event()))
+    wait_for(lambda: pcscd.closed)
+    assert not session.present and len(rig.cards) == 1
+
+
 def test_second_card_ignored_while_one_is_attached(rig):
     session, _ = rig.make()
-    session.attach('Second Reader')
-    session.attach(READER)
+    rig.presences[-1].feed({READER, 'Second Reader'})
     assert len(rig.cards) == 1 and session.present
 
 
@@ -519,9 +525,10 @@ def test_wrong_pin_tried_once_and_remembered_across_a_reinsertion(rig, caplog):
     session, _ = rig.make(pin='000000')
     assert not session.present and 'wrong PIN' in session.refused
     assert verify_calls(rig.cards[0]) == [('verify_pin', '000000')]
-    session.detach(READER)
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER}, set())
     (rig.path / 'pin.rejected').unlink()
-    session.attach(READER)
+    pcscd.feed({READER})
     assert len(rig.cards) == 2 and not session.present
     assert verify_calls(rig.cards[1]) == [] and not rig.cards[1].channel_open
     assert 'rejected for this card earlier' in session.refused
@@ -532,9 +539,10 @@ def test_wrong_pin_tried_once_and_remembered_across_a_reinsertion(rig, caplog):
 def test_a_wrong_pin_is_remembered_for_every_card_that_refused_it(rig):
     session, _ = rig.make(pin='000000')
     assert 'wrong PIN' in session.refused
-    session.detach(READER)
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER}, set())
     rig.state['card_kwargs'] = {'key_uid': b'\x02' * 32}
-    session.attach(READER)
+    pcscd.feed({READER})
     assert 'wrong PIN' in session.refused
     assert verify_calls(rig.cards[1]) == [('verify_pin', '000000')]
     session.stop()
@@ -590,12 +598,13 @@ def test_refused_reader_waits_for_a_different_card(rig):
     session, _ = rig.make()
     assert not session.present and 'no key' in session.refused
     assert rig.cards[0].transport.connected is None
-    session.attach(READER)
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
     assert len(rig.cards) == 1
-    session.detach(READER)
+    pcscd.feed(set())
     assert session.refused is None
     rig.state['card_kwargs'] = {}
-    session.attach(READER)
+    pcscd.feed({READER})
     assert session.present
 
 
@@ -648,11 +657,12 @@ def test_an_unreadable_pin_record_on_a_reopen_refuses_the_reader(rig, caplog):
     assert not session.present and session.refused == UNEXPECTED
     assert len(rig.cards) == 2 and verify_calls(rig.cards[1]) == []
     assert logged_with_traceback(caplog, str(record))
-    session.attach(READER)
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
     assert len(rig.cards) == 2
-    session.detach(READER)
+    pcscd.feed(set())
     record.rmdir()
-    session.attach(READER)
+    pcscd.feed({READER})
     assert session.present and len(rig.cards) == 3
 
 
@@ -673,7 +683,7 @@ def test_an_unexpected_error_on_a_reopen_gives_clients_the_fixed_text(rig, caplo
     assert refusal_of_a_request(user) == REFUSED_UNEXPECTED
     assert not session.present and session.refused == UNEXPECTED
     assert logged_with_traceback(caplog, f'{READER}: {error}')
-    session.attach(READER)
+    rig.presences[-1].feed({READER})
     assert len(rig.cards) == 2
 
 
@@ -707,7 +717,7 @@ def test_an_operation_failing_with_an_unexpected_error_keeps_the_session(rig, ca
     rig.state['card_kwargs'] = {'empty': True}
     assert refusal_of_a_request(user) == 'Keycard not present'
     rig.state['card_kwargs'] = {}
-    session.attach(READER)
+    rig.presences[-1].feed({READER})
     assert session.present
 
 
@@ -783,6 +793,17 @@ def test_a_card_held_at_start_is_opened_once_free(rig, caplog):
     assert verify_calls(rig.cards[-1]) == [('verify_pin', '123456')]
     digest = bytes(range(32))
     assert schnorr.verify(user.pubkey, digest, user.sign(digest))
+    rig.cards[-1].fail_next = CardConnectionException('card removed')
+    rig.state['card_kwargs'] = {'empty': True}
+    assert refusal_of_a_request(user) == 'Keycard not present'
+    assert not session.held_elsewhere
+
+
+def test_a_held_card_pcscd_does_not_report_is_not_tried_again(rig):
+    rig.state['card_kwargs'] = {'held': True}
+    rig.make()
+    time.sleep(0.1)
+    assert len(rig.cards) == 1
 
 
 def test_a_card_that_arrives_held_is_opened_once_free(rig, caplog):
