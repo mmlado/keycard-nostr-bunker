@@ -303,10 +303,31 @@ def test_a_start_with_a_pin_of_five_digits_stops_before_the_relays(tmp_path, mon
                                    'nothing was sent to the card')
     out = capsys.readouterr()
     shown = caplog.text + out.out + out.err
-    # Paths and the random transport key are not the PIN, whatever digits they hold.
+    # Paths and the random bunker key are not the PIN, whatever digits they hold.
     for other in (str(tmp_path.resolve()), str(tmp_path), transport.pubkey.hex()):
         shown = shown.replace(other, '')
     assert '12345' not in shown
+
+
+def fake_session(monkeypatch, refused=None, present=True, held=False):
+    """Put a card session in open_card's place; the result records what it was asked."""
+    seen = SimpleNamespace(pins=[], calls=[], session=None, user=object())
+
+    class Session:
+        def __init__(self, cfg, pin):
+            seen.pins.append(pin)
+            seen.session = self
+            self.refused, self.present, self.held_elsewhere = refused, present, held
+
+        def add_identity(self, key_path, pubkey_file):
+            seen.calls.append(('add_identity', key_path, pubkey_file))
+            return seen.user
+
+        def start(self):
+            seen.calls.append(('start',))
+
+    monkeypatch.setattr(cli, 'CardSession', Session)
+    return seen
 
 
 def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
@@ -315,25 +336,11 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass',
                         lambda text: pytest.fail('asked for the PIN'))
-    pins = []
-
-    class Session:
-        refused, present = None, True
-
-        def __init__(self, cfg, pin):
-            pins.append(pin)
-
-        def identity(self, key_path, pubkey_file):
-            return object()
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(cli, 'CardSession', Session)
+    seen = fake_session(monkeypatch)
     path = cli.Path(c[1])
     cli.open_card(cli.load_config(path), path)
     tried = []
-    pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
+    seen.pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
     assert tried == ['123456']
 
 
@@ -342,26 +349,11 @@ def test_open_card_serves_the_configured_key_path_from_user_pubkey(tmp_path, mon
     c = config(tmp_path, f'[keycard]\npin = "123456"\nkey_path = "{path}"\n')
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
-    calls, served = [], object()
-
-    class Session:
-        refused, present = None, True
-
-        def __init__(self, cfg, pin):
-            pass
-
-        def identity(self, key_path, pubkey_file):
-            calls.append(('identity', key_path, pubkey_file))
-            return served
-
-        def start(self):
-            calls.append(('start',))
-
-    monkeypatch.setattr(cli, 'CardSession', Session)
+    seen = fake_session(monkeypatch)
     cfg = cli.load_config(cli.Path(c[1]))
     session, user = cli.open_card(cfg, cli.Path(c[1]))
-    assert calls == [('identity', path, cli.state(cfg).user_pubkey), ('start',)]
-    assert isinstance(session, Session) and user is served
+    assert seen.calls == [('add_identity', path, cli.state(cfg).user_pubkey), ('start',)]
+    assert session is seen.session and user is seen.user
 
 
 @pytest.mark.parametrize('refused,present,held,logged', [
@@ -375,18 +367,7 @@ def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
     c = config(tmp_path, '[keycard]\npin = "123456"\n')
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
-
-    class Session:
-        def __init__(self, cfg, pin):
-            self.refused, self.present, self.held_elsewhere = refused, present, held
-
-        def identity(self, key_path, pubkey_file):
-            return object()
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(cli, 'CardSession', Session)
+    fake_session(monkeypatch, refused, present, held)
     path = cli.Path(c[1])
     cli.open_card(cli.load_config(path), path)
     assert [m for m in caplog.messages if m.startswith('Keycard:')] == ([logged] if logged else [])

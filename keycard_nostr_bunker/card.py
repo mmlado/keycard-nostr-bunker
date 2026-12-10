@@ -19,6 +19,7 @@ from typing import Callable, TypeVar
 from keycard import KeyCard, constants
 from keycard.constants import DerivationOption, SigningAlgorithm
 from keycard.exceptions import CardInUseError, KeyCardError, PINBlockedError, UntrustedCardError
+from keycard.parsing.keypath import KeyPath
 from keycard.transport import Transport
 from smartcard.Exceptions import SmartcardException
 from smartcard.pcsc.PCSCExceptions import BaseSCardException
@@ -106,13 +107,13 @@ class CardIdentity:
     def ecdh(self, peer_pubkey: bytes) -> bytes:
         return self._session.ecdh(self.key_path, peer_pubkey)
 
-    def _check(self, pubkey: bytes) -> None:
+    def check(self, pubkey: bytes) -> None:
         if self._pubkey is not None and pubkey != self._pubkey:
             raise CardError('the key on the card is not the known user key',
                             f'after changing key_path ({self.key_path}), '
                             f'delete {self.pubkey_file}')
 
-    def _remember(self, pubkey: bytes, key_uid: bytes) -> None:
+    def remember(self, pubkey: bytes, key_uid: bytes) -> None:
         if self._pubkey is None or self.key_uid is None:
             self._pubkey, self.key_uid = pubkey, key_uid
             write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
@@ -147,12 +148,17 @@ class CardSession:
         self._held: dict[str, float] = {}
         self.refused: str | None = None
 
-    def identity(self, key_path: str, pubkey_file: Path) -> CardIdentity:
+    def add_identity(self, key_path: str, pubkey_file: Path) -> CardIdentity:
         """Serve the key at key_path; it is checked each time a card is opened."""
         with self._lock:
             if self._started or self._opened is not None:
                 raise RuntimeError('add identities before start() and while no card is open')
-            if any(other.pubkey_file == pubkey_file for other in self._identities):
+            # One path can be spelled two ways, as with a leading zero.
+            same = KeyPath(key_path).to_string()
+            if any(KeyPath(other.key_path).to_string() == same for other in self._identities):
+                raise ValueError(f'{key_path} is already the key path of an identity')
+            if any(other.pubkey_file.resolve() == pubkey_file.resolve()
+                   for other in self._identities):
                 raise ValueError(f'{pubkey_file} is already the pubkey file of an identity')
             identity = CardIdentity(self, key_path, pubkey_file)
             self._identities.append(identity)
@@ -361,9 +367,9 @@ class CardSession:
         pubkeys = [self._export_pubkey(card, identity.key_path) for identity in self._identities]
         # A failed check must change no pubkey file.
         for identity, pubkey in zip(self._identities, pubkeys):
-            identity._check(pubkey)
+            identity.check(pubkey)
         for identity, pubkey in zip(self._identities, pubkeys):
-            identity._remember(pubkey, key_uid)
+            identity.remember(pubkey, key_uid)
         self._opened = _OpenCard(card, reader, version)
         self.refused = None
         self._failed.discard(reader)

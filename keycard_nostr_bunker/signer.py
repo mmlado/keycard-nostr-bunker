@@ -14,7 +14,8 @@ class SignerUnavailable(Exception):
 
 class Signer(Protocol):
     @property
-    def pubkey(self) -> bytes: ...
+    def pubkey(self) -> bytes:
+        """Raises SignerUnavailable while the key is not known yet."""
 
     def sign(self, digest: bytes) -> bytes: ...
 

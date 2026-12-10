@@ -21,7 +21,7 @@ from .nip46 import Bunker
 from .perms import Permissions
 from .pin import CardPin, service_pin_problem
 from .relay import OnRequest, Relay, RelayConn, RelayFactory, RelayPool
-from .signer import Signer, SoftwareSigner
+from .signer import Signer, SignerUnavailable, SoftwareSigner
 from .replay import ReplayWindow
 from .state import StateDir
 
@@ -254,7 +254,7 @@ def show_url_command(cfg: Config) -> int:
 def open_card(cfg: Config, config_path: Path) -> tuple[CardSession, CardIdentity]:
     pin = CardPin.resolve(cfg.keycard.pin, config_path, state(cfg))
     session = CardSession(cfg.keycard, pin)
-    user = session.identity(cfg.keycard.key_path, state(cfg).user_pubkey)
+    user = session.add_identity(cfg.keycard.key_path, state(cfg).user_pubkey)
     session.start()
     if session.refused:
         log.error('Keycard: refused: %s', session.refused)
@@ -439,29 +439,28 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
     log.info('Bunker pubkey: %s', transport.pubkey.hex())
     warn_if_open(state(cfg))
 
-    card: CardSession | None = None
+    session: CardSession | None = None
     if no_card:
-        # Not the transport key, or a client allowed to decrypt could read other clients' traffic.
+        # Not the bunker key, or a client allowed to decrypt could read other clients' traffic.
         user: Signer = SoftwareSigner.generate()
         log.warning('No card: signing with a throwaway key made for this run')
     else:
         try:
-            card, user = open_card(cfg, config_path)
+            session, user = open_card(cfg, config_path)
         except CardError as e:
             log.error('Keycard: %s', e)
             return 1
     try:
-        log.info('User pubkey: %s', user.pubkey.hex())
-    except Exception:
-        log.info('User pubkey: unknown until the bunker opens the Keycard')
-    log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
-             else f'allowed_kinds {cfg.signing.allowed_kinds}')
-
-    try:
+        try:
+            log.info('User pubkey: %s', user.pubkey.hex())
+        except SignerUnavailable:
+            log.info('User pubkey: unknown until the bunker opens the Keycard')
+        log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
+                 else f'allowed_kinds {cfg.signing.allowed_kinds}')
         asyncio.run(run(cfg, transport, user))
     finally:
-        if card is not None:
-            card.stop()
+        if session is not None:
+            session.stop()
     return 0
 
 

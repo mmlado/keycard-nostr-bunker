@@ -155,6 +155,9 @@ def rig(tmp_path, monkeypatch):
     state = {'readers': [READER], 'card_kwargs': {}}
     config_file = tmp_path / 'config.toml'
     config_file.write_text('')
+    # Each identity has its own state directory (ADR 0001).
+    agent_file = tmp_path / 'agent' / 'user.pubkey'
+    agent_file.parent.mkdir()
 
     def presence():
         presences.append(FakePresence())
@@ -171,13 +174,15 @@ def rig(tmp_path, monkeypatch):
         card_pin = CardPin.resolve(pin, config_file, StateDir(tmp_path), environ={},
                                    prompt=lambda text: None)
         session = CardSession(cfg, card_pin, factory, lambda: list(state['readers']), presence)
-        user = session.identity(cfg.key_path, StateDir(tmp_path).user_pubkey) if identity else None
+        user = (session.add_identity(cfg.key_path, StateDir(tmp_path).user_pubkey)
+                if identity else None)
         sessions.append(session)
         if start:
             session.start()
         return session, user
 
-    yield SimpleNamespace(make=make, cards=cards, presences=presences, state=state, path=tmp_path)
+    yield SimpleNamespace(make=make, cards=cards, presences=presences, state=state, path=tmp_path,
+                          agent_file=agent_file)
     for session in sessions:
         session.stop()
 
@@ -214,14 +219,14 @@ def test_ecdh_cached_per_session(rig):
 
 
 def test_ecdh_is_cached_per_peer(rig):
-    session, user = rig.make()
+    _, user = rig.make()
     a, b = (11).to_bytes(32, 'big'), (13).to_bytes(32, 'big')
     assert user.ecdh(schnorr.pubkey(a)) == schnorr.ecdh_x(a, user.pubkey)
     assert user.ecdh(schnorr.pubkey(b)) == schnorr.ecdh_x(b, user.pubkey)
 
 
 def test_ecdh_after_a_reopen_is_cached_on_the_new_card(rig):
-    session, user = rig.make()
+    _, user = rig.make()
     peer = schnorr.pubkey((11).to_bytes(32, 'big'))
     rig.cards[0].fail_next = CardConnectionException('card was reset')
     user.ecdh(peer)
@@ -231,7 +236,7 @@ def test_ecdh_after_a_reopen_is_cached_on_the_new_card(rig):
 
 
 def test_watcher_follows_the_card(rig):
-    session, user = rig.make()
+    session, _ = rig.make()
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     assert session.present and len(rig.cards) == 1
@@ -259,7 +264,7 @@ def test_lost_pcscd_closes_the_session_until_it_is_back(rig, caplog):
 
 
 def test_refused_card_is_tried_again_after_pcscd_is_back(rig):
-    session, user = rig.make((3, 1))
+    session, _ = rig.make((3, 1))
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     assert len(rig.cards) == 1
@@ -270,7 +275,7 @@ def test_refused_card_is_tried_again_after_pcscd_is_back(rig):
 
 
 def test_stop_ends_the_watcher(rig):
-    session, user = rig.make()
+    session, _ = rig.make()
     watcher = session._watcher
     session.stop()
     assert not watcher.is_alive() and rig.presences[-1].closed
@@ -281,7 +286,7 @@ def test_no_reader_at_start(rig):
     rig.state['readers'] = []
     session, user = rig.make()
     assert not session.present
-    with pytest.raises(CardNotPresent):
+    with pytest.raises(SignerUnavailable):
         user.pubkey
     with pytest.raises(CardNotPresent, match='not present'):
         user.sign(bytes(32))
@@ -292,7 +297,7 @@ def test_no_reader_at_start(rig):
 
 def test_empty_reader_then_insert(rig):
     rig.state['card_kwargs'] = {'empty': True}
-    session, user = rig.make()
+    session, _ = rig.make()
     assert not session.present and session.refused is None
     rig.state['card_kwargs'] = {}
     session.attach(READER)
@@ -302,7 +307,7 @@ def test_empty_reader_then_insert(rig):
 def test_cached_pubkey_without_card(rig):
     (rig.path / 'user.pubkey').write_text(schnorr.pubkey(SECKEY).hex() + '\n')
     rig.state['readers'] = []
-    session, user = rig.make()
+    _, user = rig.make()
     assert user.pubkey == schnorr.pubkey(SECKEY)
     with pytest.raises(CardNotPresent):
         user.ecdh(schnorr.pubkey((11).to_bytes(32, 'big')))
@@ -328,7 +333,7 @@ def test_wrong_card_refused_before_the_pin(rig, caplog):
 
 def test_wrong_key_refused_after_the_pin(rig, caplog):
     (rig.path / 'user.pubkey').write_text(schnorr.pubkey((9).to_bytes(32, 'big')).hex() + '\n')
-    session, user = rig.make()
+    session, _ = rig.make()
     assert not session.present and 'not the known user key' in session.refused
     assert str(rig.path) not in session.refused and str(rig.path) in caplog.text
     assert rig.cards[0].transport.connected is None
@@ -337,7 +342,7 @@ def test_wrong_key_refused_after_the_pin(rig, caplog):
 def two_identities(rig, agent_file=None):
     rig.state['card_kwargs'] = {'keys': {PATH: SECKEY, PATH2: SECKEY2}}
     session, user = rig.make(start=False)
-    agent = session.identity(PATH2, agent_file or rig.path / 'agent.pubkey')
+    agent = session.add_identity(PATH2, agent_file or rig.agent_file)
     session.start()
     return session, user, agent
 
@@ -350,12 +355,12 @@ def test_two_identities_share_one_card_session_and_one_pin(rig):
     digest = bytes(range(32))
     assert schnorr.verify(user.pubkey, digest, user.sign(digest))
     assert schnorr.verify(agent.pubkey, digest, agent.sign(digest))
-    assert (rig.path / 'agent.pubkey').read_text() == f'{agent.pubkey.hex()}\n{KEY_UID.hex()}\n'
+    assert rig.agent_file.read_text() == f'{agent.pubkey.hex()}\n{KEY_UID.hex()}\n'
     assert (rig.path / 'user.pubkey').read_text() == f'{user.pubkey.hex()}\n{KEY_UID.hex()}\n'
 
 
 def test_ecdh_is_cached_per_identity(rig):
-    session, user, agent = two_identities(rig)
+    _, user, agent = two_identities(rig)
     peer = (11).to_bytes(32, 'big')
     assert user.ecdh(schnorr.pubkey(peer)) == schnorr.ecdh_x(peer, user.pubkey)
     assert agent.ecdh(schnorr.pubkey(peer)) == schnorr.ecdh_x(peer, agent.pubkey)
@@ -364,19 +369,20 @@ def test_ecdh_is_cached_per_identity(rig):
 
 
 def test_a_second_identity_with_another_key_refuses_the_card_and_writes_nothing(rig, caplog):
-    agent_file = rig.path / 'agent.pubkey'
-    agent_file.write_text(schnorr.pubkey((9).to_bytes(32, 'big')).hex() + '\n')
-    session, user, agent = two_identities(rig, agent_file)
+    agent_file = rig.agent_file
+    wrong = schnorr.pubkey((9).to_bytes(32, 'big')).hex() + '\n'
+    agent_file.write_text(wrong)
+    session, _, _ = two_identities(rig, agent_file)
     assert not session.present and 'not the known user key' in session.refused
     assert f"after changing key_path ({PATH2}), delete {agent_file}" in caplog.text
-    assert not (rig.path / 'user.pubkey').exists()
+    assert not (rig.path / 'user.pubkey').exists() and agent_file.read_text() == wrong
     assert rig.cards[0].transport.connected is None
 
 
 def test_a_second_identity_from_another_card_refuses_it_before_the_pin(rig, caplog):
-    agent_file = rig.path / 'agent.pubkey'
+    agent_file = rig.agent_file
     agent_file.write_text(f'{schnorr.pubkey(SECKEY2).hex()}\n{"02" * 32}\n')
-    session, user, agent = two_identities(rig, agent_file)
+    session, _, _ = two_identities(rig, agent_file)
     assert not session.present and 'key UID' in session.refused
     assert f'delete {agent_file}' in caplog.text
     assert verify_calls(rig.cards[0]) == []
@@ -384,40 +390,40 @@ def test_a_second_identity_from_another_card_refuses_it_before_the_pin(rig, capl
 
 def test_a_first_identity_from_another_card_refuses_it_before_the_pin(rig):
     (rig.path / 'user.pubkey').write_text(f'{schnorr.pubkey(SECKEY).hex()}\n{"02" * 32}\n')
-    session, user, agent = two_identities(rig)
+    session, _, _ = two_identities(rig)
     assert not session.present and 'key UID' in session.refused
     assert verify_calls(rig.cards[0]) == []
-    assert not (rig.path / 'agent.pubkey').exists()
+    assert not rig.agent_file.exists()
 
 
 def test_a_first_identity_with_another_key_refuses_the_card_and_keeps_its_file(rig):
     wrong = schnorr.pubkey((9).to_bytes(32, 'big')).hex() + '\n'
     (rig.path / 'user.pubkey').write_text(wrong)
-    session, user, agent = two_identities(rig)
+    session, _, _ = two_identities(rig)
     assert not session.present and 'not the known user key' in session.refused
     assert (rig.path / 'user.pubkey').read_text() == wrong
-    assert not (rig.path / 'agent.pubkey').exists()
+    assert not rig.agent_file.exists()
 
 
 @pytest.mark.parametrize('readers', [[READER], []])
 def test_an_identity_cannot_be_added_once_the_session_has_started(rig, readers):
     rig.state['readers'] = readers
-    session, user = rig.make()
+    session, _ = rig.make()
     with pytest.raises(RuntimeError, match='add identities before start'):
-        session.identity(PATH2, rig.path / 'agent.pubkey')
+        session.add_identity(PATH2, rig.agent_file)
 
 
 def test_an_identity_cannot_be_added_while_a_card_is_open(rig):
-    session, user = rig.make(start=False)
+    session, _ = rig.make(start=False)
     session.attach(READER)
     assert session.present
     with pytest.raises(RuntimeError, match='while no card is open'):
-        session.identity(PATH2, rig.path / 'agent.pubkey')
+        session.add_identity(PATH2, rig.agent_file)
 
 
 def test_a_key_path_without_an_identity_is_not_used(rig):
     rig.state['card_kwargs'] = {'keys': {PATH: SECKEY, PATH2: SECKEY2}}
-    session, user = rig.make()
+    session, _ = rig.make()
     with pytest.raises(ValueError, match='no identity at'):
         session.sign(PATH2, bytes(32))
     with pytest.raises(ValueError, match='no identity at'):
@@ -426,15 +432,38 @@ def test_a_key_path_without_an_identity_is_not_used(rig):
 
 
 def test_a_session_without_an_identity_opens_no_card(rig):
-    session, user = rig.make(identity=False)
+    session, _ = rig.make(identity=False)
     assert not session.present and 'no identity' in session.refused
     assert not rig.cards[0].channel_open and rig.cards[0].calls == []
 
 
-def test_two_identities_cannot_share_a_pubkey_file(rig):
-    session, user = rig.make(start=False)
+def exports(card):
+    return [c for c in card.calls if c[0] == 'export_key']
+
+
+@pytest.mark.parametrize('first,second', [
+    ('user.pubkey', 'user.pubkey'),
+    ('user.pubkey', 'agent/../user.pubkey'),
+    ('agent/../user.pubkey', 'user.pubkey'),
+    ('user.pubkey', 'link/user.pubkey'),
+])
+def test_two_identities_cannot_share_a_pubkey_file(rig, first, second):
+    (rig.path / 'link').symlink_to(rig.path)
+    session, _ = rig.make(start=False, identity=False)
+    session.add_identity(PATH, rig.path / first)
     with pytest.raises(ValueError, match='already the pubkey file'):
-        session.identity(PATH2, rig.path / 'user.pubkey')
+        session.add_identity(PATH2, rig.path / second)
+    session.start()
+    assert session.present and len(exports(rig.cards[0])) == 1
+
+
+@pytest.mark.parametrize('path', [PATH, "m/43'/60'/1581'/00'/0"])
+def test_two_identities_cannot_share_a_key_path(rig, path):
+    session, _ = rig.make(start=False)
+    with pytest.raises(ValueError, match='already the key path'):
+        session.add_identity(path, rig.agent_file)
+    session.start()
+    assert session.present and len(exports(rig.cards[0])) == 1
 
 
 def test_detach_drops_session_and_clears_refusal(rig):
@@ -473,7 +502,7 @@ def test_reopen_fails_when_the_card_is_gone(rig, caplog):
 
 
 def test_second_card_ignored_while_one_is_attached(rig):
-    session, user = rig.make()
+    session, _ = rig.make()
     session.attach('Second Reader')
     session.attach(READER)
     assert len(rig.cards) == 1 and session.present
@@ -481,13 +510,13 @@ def test_second_card_ignored_while_one_is_attached(rig):
 
 def test_reader_filter(rig):
     rig.state['readers'] = [READER, 'Other Reader 01 00']
-    session, user = rig.make(reader='Other')
+    session, _ = rig.make(reader='Other')
     assert session.present and rig.cards[0].transport.connected == 1
     assert len(rig.cards) == 1
 
 
 def test_wrong_pin_tried_once_and_remembered_across_a_reinsertion(rig, caplog):
-    session, user = rig.make(pin='000000')
+    session, _ = rig.make(pin='000000')
     assert not session.present and 'wrong PIN' in session.refused
     assert verify_calls(rig.cards[0]) == [('verify_pin', '000000')]
     session.detach(READER)
@@ -501,7 +530,7 @@ def test_wrong_pin_tried_once_and_remembered_across_a_reinsertion(rig, caplog):
 
 
 def test_a_wrong_pin_is_remembered_for_every_card_that_refused_it(rig):
-    session, user = rig.make(pin='000000')
+    session, _ = rig.make(pin='000000')
     assert 'wrong PIN' in session.refused
     session.detach(READER)
     rig.state['card_kwargs'] = {'key_uid': b'\x02' * 32}
@@ -517,7 +546,7 @@ def test_a_wrong_pin_is_remembered_for_every_card_that_refused_it(rig):
 
 def test_last_pin_attempt_is_not_spent(rig):
     rig.state['card_kwargs'] = {'pin_retries': 1}
-    session, user = rig.make()
+    session, _ = rig.make()
     assert not session.present
     assert session.refused == ('only 1 PIN attempt left; not spending it. '
                                'Check the PIN with keycard-cli, or unblock it with the PUK')
@@ -526,14 +555,14 @@ def test_last_pin_attempt_is_not_spent(rig):
 
 def test_no_attempts_left_is_refused_as_blocked(rig):
     rig.state['card_kwargs'] = {'pin_retries': 0}
-    session, user = rig.make()
+    session, _ = rig.make()
     assert session.refused == 'PIN is blocked; unblock it with the PUK'
     assert verify_calls(rig.cards[0]) == [] and not rig.cards[0].channel_open
 
 
 def test_a_refused_pin_is_not_logged_as_verified(rig, caplog):
     caplog.set_level(logging.INFO)
-    session, user = rig.make(pin='000000')
+    session, _ = rig.make(pin='000000')
     assert 'wrong PIN' in session.refused
     assert 'Keycard: PIN verified' not in caplog.messages
 
@@ -544,21 +573,21 @@ def test_a_reader_error_during_verify_pin_is_not_a_refusal(rig, monkeypatch):
         raise CardConnectionException('removed')
 
     monkeypatch.setattr(FakeCard, 'verify_pin', lost)
-    session, user = rig.make()
+    session, _ = rig.make()
     assert not session.present and session.refused is None
     assert not (rig.path / 'pin.rejected').exists()
 
 
 def test_a_pin_blocked_at_verify_is_refused_as_not_verified(rig):
     rig.state['card_kwargs'] = {'blocked': True}
-    session, user = rig.make()
+    session, _ = rig.make()
     assert not session.present and session.refused == 'PIN not verified: PIN is blocked'
     assert not (rig.path / 'pin.rejected').exists()
 
 
 def test_refused_reader_waits_for_a_different_card(rig):
     rig.state['card_kwargs'] = {'key_loaded': False}
-    session, user = rig.make()
+    session, _ = rig.make()
     assert not session.present and 'no key' in session.refused
     assert rig.cards[0].transport.connected is None
     session.attach(READER)
@@ -571,7 +600,7 @@ def test_refused_reader_waits_for_a_different_card(rig):
 
 
 def test_old_applet_refused(rig):
-    session, user = rig.make((3, 1))
+    session, _ = rig.make((3, 1))
     assert not session.present and 'Schnorr' in session.refused
     assert verify_calls(rig.cards[0]) == []
 
@@ -791,7 +820,7 @@ def test_a_card_held_on_a_reopen_is_opened_once_free(rig, caplog):
 
 def test_a_held_card_taken_out_is_no_longer_waited_for(rig):
     rig.state['card_kwargs'] = {'held': True}
-    session, user = rig.make()
+    _, user = rig.make()
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     assert refusal_of_a_request(user) == IN_USE
@@ -804,7 +833,7 @@ def test_a_held_card_taken_out_is_no_longer_waited_for(rig):
 
 def test_lost_pcscd_ends_the_wait_for_a_held_card(rig):
     rig.state['card_kwargs'] = {'held': True}
-    session, user = rig.make()
+    _, user = rig.make()
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     assert refusal_of_a_request(user) == IN_USE
