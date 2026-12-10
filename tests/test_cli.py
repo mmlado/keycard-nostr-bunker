@@ -8,6 +8,7 @@ from keycard_nostr_bunker import cli
 from keycard_nostr_bunker.admission import Admission, AdmissionError, defer
 from keycard_nostr_bunker.cli import build_parser, main
 from keycard_nostr_bunker.configure import SetupCancelled
+from keycard_nostr_bunker.identity import Identity
 from keycard_nostr_bunker.state import StateDir
 from keycard_nostr_bunker.signer import SoftwareSigner
 
@@ -338,7 +339,8 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
                         lambda text: pytest.fail('asked for the PIN'))
     seen = fake_session(monkeypatch)
     path = cli.Path(c[1])
-    cli.open_card(cli.load_config(path), path)
+    cfg = cli.load_config(path)
+    cli.open_card(cfg, path, Identity(cfg))
     tried = []
     seen.pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
     assert tried == ['123456']
@@ -351,8 +353,8 @@ def test_open_card_serves_the_configured_key_path_from_user_pubkey(tmp_path, mon
         monkeypatch.delenv(name, raising=False)
     seen = fake_session(monkeypatch)
     cfg = cli.load_config(cli.Path(c[1]))
-    session, user = cli.open_card(cfg, cli.Path(c[1]))
-    assert seen.calls == [('add_identity', path, cli.state(cfg).user_pubkey), ('start',)]
+    session, user = cli.open_card(cfg, cli.Path(c[1]), Identity(cfg))
+    assert seen.calls == [('add_identity', path, tmp_path / 'user.pubkey'), ('start',)]
     assert session is seen.session and user is seen.user
 
 
@@ -369,5 +371,6 @@ def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
         monkeypatch.delenv(name, raising=False)
     fake_session(monkeypatch, refused, present, held)
     path = cli.Path(c[1])
-    cli.open_card(cli.load_config(path), path)
+    cfg = cli.load_config(path)
+    cli.open_card(cfg, path, Identity(cfg))
     assert [m for m in caplog.messages if m.startswith('Keycard:')] == ([logged] if logged else [])

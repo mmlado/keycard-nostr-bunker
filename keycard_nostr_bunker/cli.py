@@ -17,6 +17,7 @@ from .admission import CONFIG, Admission, AdmissionError, Approver, ClientRecord
 from .card import CardError, CardIdentity, CardSession, list_readers
 from .config import Config, load_config
 from .configure import SetupCancelled, setup, write_template
+from .identity import Identity
 from .nip46 import Bunker
 from .perms import Permissions
 from .pin import CardPin, service_pin_problem
@@ -40,33 +41,11 @@ def default_config() -> Path:
     return base / 'keycard-nostr-bunker' / 'config.toml'
 
 
-def bunker_url(pubkey_hex: str, relays: list[str], secret: str) -> str:
-    params = [f'relay={url}' for url in relays]
-    if secret:
-        params.append(f'secret={secret}')
-    return f'bunker://{pubkey_hex}?' + '&'.join(params)
-
-
-def state(cfg: Config) -> StateDir:
-    return StateDir.for_signer_key(cfg.signer.key_file)
-
-
 def warn_if_open(state: StateDir) -> None:
     """Report a state directory other users can enter; it may be shared, so leave it alone."""
     if state.open_to_others():
         log.warning('%s is open to other users; the files in it are private, but run: '
                     'chmod 700 %s', state.path, state.path)
-
-
-def open_admission(cfg: Config, approver: Approver | None = None,
-                   on_rotate: Callable[[], None] | None = None) -> Admission:
-    return Admission(state(cfg), secret=cfg.connection.secret,
-                     rotate=cfg.connection.rotate_secret, approver=approver,
-                     authorized=cfg.connection.authorized_clients, on_rotate=on_rotate)
-
-
-def current_url(cfg: Config, transport: SoftwareSigner, secret: str) -> str:
-    return bunker_url(transport.pubkey.hex(), cfg.relay.urls, secret)
 
 
 def show_url(url: str, reason: str, say: Callable[[str], None] = print) -> None:
@@ -198,7 +177,8 @@ def _row(record: ClientRecord) -> str:
 
 
 def manage_clients(cfg: Config, action: str, pubkey: str | None) -> int:
-    admission = open_admission(cfg)
+    identity = Identity(cfg)
+    admission = identity.admission()
     match action:
         case 'list':
             rows = [_row(record) for record in admission.clients()]
@@ -216,11 +196,11 @@ def manage_clients(cfg: Config, action: str, pubkey: str | None) -> int:
             print(f'Approved {pubkey}, requested: {record.perms.describe()}')
         case 'revoke':
             assert pubkey
-            return revoke(cfg, admission, pubkey)
+            return revoke(identity, admission, pubkey)
     return 0
 
 
-def revoke(cfg: Config, admission: Admission, pubkey: str) -> int:
+def revoke(identity: Identity, admission: Admission, pubkey: str) -> int:
     result = admission.revoke(pubkey)
     if result.removed:
         print(f'Revoked {pubkey}')
@@ -236,25 +216,25 @@ def revoke(cfg: Config, admission: Admission, pubkey: str) -> int:
                     'or the revoked client can connect again')
     if result.rotated:
         print('Secret rotated; the running bunker uses the new one at once.')
-        key_file = state(cfg).signer_key
-        if key_file.exists():
-            print(current_url(cfg, SoftwareSigner.load(key_file), admission.secret))
+        if identity.bunker_key() is not None:
+            print(identity.url(admission))
     return 1 if result.in_config else 0
 
 
 def show_url_command(cfg: Config) -> int:
-    key_file = state(cfg).signer_key
-    if not key_file.exists():
-        log.error('%s does not exist yet; run the bunker once first', key_file)
+    identity = Identity(cfg)
+    if identity.bunker_key() is None:
+        log.error('%s does not exist yet; run the bunker once first', identity.state.signer_key)
         return 1
-    print(current_url(cfg, SoftwareSigner.load(key_file), open_admission(cfg).secret))
+    print(identity.url(identity.admission()))
     return 0
 
 
-def open_card(cfg: Config, config_path: Path) -> tuple[CardSession, CardIdentity]:
-    pin = CardPin.resolve(cfg.keycard.pin, config_path, state(cfg))
+def open_card(cfg: Config, config_path: Path,
+              identity: Identity) -> tuple[CardSession, CardIdentity]:
+    pin = CardPin.resolve(cfg.keycard.pin, config_path, identity.state)
     session = CardSession(cfg.keycard, pin)
-    user = session.add_identity(cfg.keycard.key_path, state(cfg).user_pubkey)
+    user = session.add_identity(cfg.keycard.key_path, identity.state.user_pubkey)
     session.start()
     if session.refused:
         log.error('Keycard: refused: %s', session.refused)
@@ -263,10 +243,11 @@ def open_card(cfg: Config, config_path: Path) -> tuple[CardSession, CardIdentity
     return session, user
 
 
-async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
+async def run(cfg: Config, identity: Identity, user: Signer,
               relay_factory: RelayFactory | None = None,
               stop: asyncio.Event | None = None) -> None:
     """Serve requests until stop is set; without a stop event, until SIGINT or SIGTERM."""
+    transport = identity.make_bunker_key()
     approver: Approver | None = None
     if cfg.connection.approve_clients:
         interactive = sys.stdin.isatty()
@@ -277,15 +258,15 @@ async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
     say = approver.announce if isinstance(approver, TerminalApprover) else print
 
     def rotated() -> None:
-        show_url(current_url(cfg, transport, admission.secret), 'Secret rotated', say)
+        show_url(identity.url(admission), 'Secret rotated', say)
 
-    admission = open_admission(cfg, approver, on_rotate=rotated)
+    admission = identity.admission(approver, on_rotate=rotated)
     log.info('Admitted clients: %d', len(admission.clients()))
     waiting = len(admission.pending())
     if approver is None and waiting:
         log.warning('Clients waiting for approval: %d; with approve_clients off they need a '
                     'current URL, or keycard-nostr-bunker clients approve <pubkey>', waiting)
-    replay = ReplayWindow(state(cfg).seen)
+    replay = ReplayWindow(identity.state.seen)
     bunker = Bunker(transport, user, cfg.signing, admission, replay)
 
     def connect_relay(url: str, on_request: OnRequest) -> Relay:
@@ -299,7 +280,7 @@ async def run(cfg: Config, transport: SoftwareSigner, user: Signer,
             loop.add_signal_handler(sig, stop.set)
     pool.start()
 
-    show_url(current_url(cfg, transport, admission.secret), 'Bunker ready')
+    show_url(identity.url(admission), 'Bunker ready')
     try:
         await stop.wait()
     finally:
@@ -429,15 +410,15 @@ def first_run(path: Path) -> bool:
 
 
 def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
+    identity = Identity(cfg)
     log.info('Config: %s', config_path.resolve())
-    log.info('State: %s', state(cfg).path)
+    log.info('State: %s', identity.state.path)
     if not cfg.relay.urls:
         log.error('No relay URLs configured')
         return 1
 
-    transport = SoftwareSigner.load_or_generate(state(cfg).signer_key)
-    log.info('Bunker pubkey: %s', transport.pubkey.hex())
-    warn_if_open(state(cfg))
+    log.info('Bunker pubkey: %s', identity.make_bunker_key().pubkey.hex())
+    warn_if_open(identity.state)
 
     session: CardSession | None = None
     if no_card:
@@ -446,7 +427,7 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
         log.warning('No card: signing with a throwaway key made for this run')
     else:
         try:
-            session, user = open_card(cfg, config_path)
+            session, user = open_card(cfg, config_path, identity)
         except CardError as e:
             log.error('Keycard: %s', e)
             return 1
@@ -457,7 +438,7 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
             log.info('User pubkey: unknown until the bunker opens the Keycard')
         log.info('Signing policy: %s', cfg.signing.policy if cfg.signing.policy == 'all'
                  else f'allowed_kinds {cfg.signing.allowed_kinds}')
-        asyncio.run(run(cfg, transport, user))
+        asyncio.run(run(cfg, identity, user))
     finally:
         if session is not None:
             session.stop()

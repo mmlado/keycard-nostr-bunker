@@ -11,8 +11,9 @@ import pytest
 from relays import FakeRelay, StandInRelay
 
 from keycard_nostr_bunker import cli, envelope
-from keycard_nostr_bunker.cli import TerminalApprover, open_admission, run
+from keycard_nostr_bunker.cli import TerminalApprover, run
 from keycard_nostr_bunker.config import Config
+from keycard_nostr_bunker.identity import Identity
 from keycard_nostr_bunker.perms import Permissions
 from keycard_nostr_bunker.relay import RelayConn
 from keycard_nostr_bunker.replay import ReplayWindow
@@ -40,11 +41,15 @@ def config(tmp_path, **connection):
     return cfg
 
 
+def open_admission(cfg):
+    return Identity(cfg).admission()
+
+
 def test_no_card_signs_with_its_own_key(tmp_path, monkeypatch):
     seen = {}
 
-    async def fake_run(cfg, transport, user):
-        seen.update(transport=transport, user=user)
+    async def fake_run(cfg, identity, user):
+        seen.update(transport=identity.bunker_key(), user=user)
 
     monkeypatch.setattr(cli, 'run', fake_run)
     assert cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=True) == 0
@@ -59,13 +64,13 @@ def fake_open_card(monkeypatch, user, raises=None):
         def stop(self):
             seen.stopped += 1
 
-    async def fake_run(cfg, transport, user):
+    async def fake_run(cfg, identity, user):
         assert not seen.stopped
         seen.served.append(user)
         if raises:
             raise raises
 
-    monkeypatch.setattr(cli, 'open_card', lambda cfg, path: (Session(), user))
+    monkeypatch.setattr(cli, 'open_card', lambda cfg, path, identity: (Session(), user))
     monkeypatch.setattr(cli, 'run', fake_run)
     return seen
 
@@ -125,13 +130,14 @@ def answer(transport, published):
 
 def serve(cfg, events, failing=()):
     """Run the bunker, hand each event to the first relay, and stop."""
-    transport = SoftwareSigner.load_or_generate(cfg.signer.key_file)
+    identity = Identity(cfg)
+    transport = identity.make_bunker_key()
     relays = []
     factory = FakeRelay.factory(relays, failing)
 
     async def main():
         stop = asyncio.Event()
-        task = asyncio.create_task(run(cfg, transport, USER, relay_factory=factory, stop=stop))
+        task = asyncio.create_task(run(cfg, identity, USER, relay_factory=factory, stop=stop))
         while len(relays) < len(cfg.relay.urls):
             await asyncio.sleep(0)
         for make in events:
@@ -151,13 +157,14 @@ def test_each_relay_is_asked_for_request_events_to_the_bunker_key_since_the_repl
     monkeypatch.setattr(ReplayWindow, 'since', lambda self: next(since))
     monkeypatch.setattr(cli, 'RelayConn', functools.partial(RelayConn, reconnect_min=0.02))
     cfg = config(tmp_path)
-    transport = SoftwareSigner.load_or_generate(cfg.signer.key_file)
+    identity = Identity(cfg)
+    transport = identity.make_bunker_key()
 
     async def main():
         async with StandInRelay() as relay:
             cfg.relay.urls = [relay.url]
             stop = asyncio.Event()
-            task = asyncio.create_task(run(cfg, transport, USER, stop=stop))
+            task = asyncio.create_task(run(cfg, identity, USER, stop=stop))
             try:
                 first = await relay.next_message()
                 await relay.close()
