@@ -414,6 +414,25 @@ def test_a_rotation_shows_the_url_of_its_identity(tmp_path, monkeypatch):
                     f'&relay=wss://b.example&secret={secret}\n')
 
 
+def test_at_start_each_url_on_a_terminal_is_headed_by_its_identity(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+    monkeypatch.setattr(cli.sys.stdout, 'isatty', lambda: True)
+    cfg = with_agent(config(tmp_path, rotate_secret=False))
+    keys, _ = serve_identities(cfg, [])
+    secrets = {i.name: i.admission().secret for i in identities(cfg)}
+    relays = 'relay=wss://a.example&relay=wss://b.example'
+    assert capsys.readouterr().out == ''.join(
+        f'\n[{name}]\nbunker://{keys[name].pubkey.hex()}?{relays}&secret={secrets[name]}\n\n'
+        for name in ('default', 'agent'))
+
+
+def test_off_a_terminal_no_url_is_printed_at_start(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+    serve_identities(with_agent(config(tmp_path)), [])
+    assert capsys.readouterr().out == ''
+
+
 def test_each_relay_is_asked_for_the_request_events_of_every_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
     cfg = with_agent(config(tmp_path))

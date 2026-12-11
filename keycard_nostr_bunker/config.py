@@ -11,6 +11,7 @@ from keycard.parsing.keypath import KeyPath
 
 DEFAULT_KEY_PATH = "m/43'/60'/1581'/0'/0"
 SIGNING_POLICIES = ('allowed_kinds', 'all')
+SIGNING_KINDS_SETTING = 'signing.allowed_kinds'
 USUAL_KINDS = (0, 1, 3, 4, 5, 6, 7, 13, 10002, 10050, 22242)
 DEFAULT_PORTS = {'ws': 80, 'wss': 443}
 # The applet computes ECDH only under NIP-06 (m/44'/1237') and EIP-1581 (m/43'/60'/1581').
@@ -74,6 +75,7 @@ class IdentityConfig:
     signing: SigningConfig
     secret: str = ''
     rotate_secret: bool = True
+    kinds_setting: str = SIGNING_KINDS_SETTING
 
 
 @dataclass
@@ -145,18 +147,19 @@ def _identity(values: Any, cfg: Config) -> IdentityConfig:
     if not 0 <= entry.account <= MAX_ACCOUNT:
         raise ValueError(f'identity {entry.name}: account must be 0 to {MAX_ACCOUNT}')
     signing = cfg.signing
+    lists_kinds = 'allowed_kinds' in values
     # Otherwise kinds listed for an identity under [signing] policy = "all" would limit nothing.
     policy = entry.policy if 'policy' in values else (
-        'allowed_kinds' if 'allowed_kinds' in values else signing.policy)
-    own = SigningConfig(policy, list(entry.allowed_kinds if 'allowed_kinds' in values
-                                     else signing.allowed_kinds))
+        'allowed_kinds' if lists_kinds else signing.policy)
+    own = SigningConfig(policy, list(entry.allowed_kinds if lists_kinds else signing.allowed_kinds))
     if own.policy not in SIGNING_POLICIES:
         raise ValueError(f'identity {entry.name}: policy must be one of {SIGNING_POLICIES}')
     rotate = (entry.rotate_secret if 'rotate_secret' in values
               else not entry.secret and cfg.connection.rotate_secret)
     if rotate and entry.secret:
         raise ValueError(f'identity {entry.name}: rotate_secret needs an empty secret')
-    return IdentityConfig(entry.name, account_key_path(entry.account), own, entry.secret, rotate)
+    return IdentityConfig(entry.name, account_key_path(entry.account), own, entry.secret, rotate,
+                          'allowed_kinds' if lists_kinds else SIGNING_KINDS_SETTING)
 
 
 def _identities(values: Any, cfg: Config) -> list[IdentityConfig]:

@@ -43,6 +43,7 @@ class Identity:
         self.name = entry.name
         self.key_path = entry.key_path
         self.signing = entry.signing
+        self.kinds_setting = entry.kinds_setting
         self.label = entry.name if cfg.extra_identities else ''
         self._bunker_key: SoftwareSigner | None = None
 

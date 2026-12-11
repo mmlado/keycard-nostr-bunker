@@ -7,7 +7,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
-from .state import DIR_MODE, FILE_MODE, write_private
+from .state import FILE_MODE, make_private_dir, write_private
 
 # A request is served only while its created_at is this close to now, either way.
 WINDOW = 60
@@ -95,7 +95,7 @@ class _SeenIds:
         if self._lines >= 2 * len(self._ids) + COMPACT_SLACK:
             self._compact()
             return
-        self._path.parent.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+        make_private_dir(self._path.parent)
         fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, FILE_MODE)
         with os.fdopen(fd, 'a') as f:
             f.write(f'{event_id} {created_at}\n')

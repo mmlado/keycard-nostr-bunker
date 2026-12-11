@@ -160,6 +160,7 @@ def test_an_identity_can_have_its_own_signing_policy(tmp_path):
     agent, bot = cfg.extra_identities
     assert (agent.signing.policy, agent.signing.allowed_kinds) == ('allowed_kinds', [1])
     assert (bot.signing.policy, bot.signing.allowed_kinds) == ('allowed_kinds', [7])
+    assert (agent.kinds_setting, bot.kinds_setting) == ('allowed_kinds', 'allowed_kinds')
     assert cfg.signing.allowed_kinds == list(USUAL_KINDS)
 
 
@@ -170,6 +171,19 @@ def test_policy_alone_takes_the_kinds_of_signing_and_kinds_alone_limit_to_them(t
     agent, bot = cfg.extra_identities
     assert (agent.signing.policy, agent.signing.allowed_kinds) == ('allowed_kinds', [1, 7])
     assert (bot.signing.policy, bot.signing.allowed_kinds) == ('allowed_kinds', [])
+    assert (agent.kinds_setting, bot.kinds_setting) == ('signing.allowed_kinds', 'allowed_kinds')
+
+
+def test_an_identity_that_lists_the_kinds_of_signing_names_its_own(tmp_path):
+    [agent] = load_config(write(tmp_path, '[signing]\nallowed_kinds = [1, 7]\n'
+                                + AGENT + 'allowed_kinds = [1, 7]\n')).extra_identities
+    assert agent.kinds_setting == 'allowed_kinds'
+
+
+def test_an_identity_without_kinds_of_its_own_names_those_of_signing(tmp_path):
+    [agent] = load_config(write(tmp_path, AGENT)).extra_identities
+    assert agent.signing.allowed_kinds == list(USUAL_KINDS)
+    assert agent.kinds_setting == 'signing.allowed_kinds'
 
 
 @pytest.mark.parametrize('text,secret,rotate', [
