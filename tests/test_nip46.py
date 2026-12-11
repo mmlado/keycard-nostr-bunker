@@ -112,12 +112,11 @@ def test_signing_policy_decides_for_every_client():
     assert sign(b, 3)['error'] == 'kind 3 is not in signing.allowed_kinds'
 
 
-@pytest.mark.parametrize('label,setting', [('', 'signing.allowed_kinds'),
-                                           ('default', 'signing.allowed_kinds'),
-                                           ('agent', 'allowed_kinds')])
-def test_a_refused_kind_names_the_setting_of_its_identity(label, setting):
+@pytest.mark.parametrize('setting', ['allowed_kinds', 'signing.allowed_kinds'])
+def test_a_refused_kind_names_the_setting_its_kinds_come_from(setting):
     b = Bunker(TRANSPORT, USER, SigningConfig('allowed_kinds', [1]),
-               Admission(None, secret=SECRET, authorized=[CLIENT.pubkey.hex()]), None, label)
+               Admission(None, secret=SECRET, authorized=[CLIENT.pubkey.hex()]),
+               kinds_setting=setting)
     assert sign(b, 3)['error'] == f'kind 3 is not in {setting}'
 
 

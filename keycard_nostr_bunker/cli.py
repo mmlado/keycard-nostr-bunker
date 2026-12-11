@@ -306,7 +306,7 @@ def _bunker(identity: Identity, user: Signer, approver: Approver | None,
                     'current URL, or keycard-nostr-bunker clients approve <pubkey>%s',
                     identity.tag, waiting, _choose(identity))
     return Bunker(identity.make_bunker_key(), user, identity.signing, admission, replay,
-                  identity.label)
+                  identity.label, identity.kinds_setting)
 
 
 async def run(cfg: Config, served: list[tuple[Identity, Signer]],

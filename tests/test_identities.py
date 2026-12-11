@@ -194,6 +194,19 @@ def test_an_identity_with_its_own_policy_refuses_a_kind_the_other_signs(tmp_path
     serve(write_config(tmp_path), script)
 
 
+def test_identities_that_take_the_kinds_of_signing_name_that_setting(tmp_path, serve):
+    entry = '[[identity]]\nname = "agent"\naccount = 1\npolicy = "allowed_kinds"\n'
+
+    async def script(served):
+        user_key, agent_key = await connected(served)
+        for key, peer in ((user_key, ALICE), (agent_key, BOB)):
+            assert await served.sign(key, peer, 3) == \
+                'error: kind 3 is not in signing.allowed_kinds'
+        assert (await served.sign(agent_key, BOB, 7))['kind'] == 7
+
+    serve(write_config(tmp_path, entry), script)
+
+
 @pytest.mark.parametrize('wrong', ['default', 'agent'])
 def test_a_card_whose_key_at_either_path_is_not_the_remembered_one_is_refused(
         tmp_path, serve, caplog, wrong):

@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from . import envelope, nip01, nip04, nip44
 from .admission import Admission, AdmissionError
-from .config import DEFAULT_IDENTITY, SigningConfig
+from .config import SIGNING_KINDS_SETTING, SigningConfig
 from .replay import ReplayWindow
 from .signer import Signer, SignerUnavailable
 
@@ -25,22 +25,23 @@ class Bunker:
 
     transport: the bunker key clients address; user: the identity that signs;
     admission: who may connect and what each client may ask for; label, when
-    given, names the identity at the start of each log line.
+    given, names the identity at the start of each log line; kinds_setting is the
+    setting a refused kind is said to be missing from.
 
     handle may run on several threads at once; the user signer serializes
     its own card access and admission its own state.
     """
 
     def __init__(self, transport: Signer, user: Signer, signing: SigningConfig,
-                 admission: Admission, replay: ReplayWindow | None = None, label: str = ''):
+                 admission: Admission, replay: ReplayWindow | None = None, label: str = '',
+                 kinds_setting: str = SIGNING_KINDS_SETTING):
         self.transport = transport
         self.user = user
         self.signing = signing
         self.admission = admission
         self.replay = replay if replay is not None else ReplayWindow()
         self._tag = f'[{label}] ' if label else ''
-        self._kinds = ('signing.allowed_kinds' if label in ('', DEFAULT_IDENTITY)
-                       else 'allowed_kinds')
+        self._kinds = kinds_setting
         self._transport_shared: dict[str, bytes] = {}
 
     def handle(self, event: dict[str, Any], source: str = '') -> dict[str, Any] | None:

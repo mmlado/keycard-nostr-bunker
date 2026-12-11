@@ -94,6 +94,6 @@ def test_expired_ids_leave_the_file_on_restart(tmp_path):
 
 
 def test_the_seen_file_is_private(tmp_path):
-    path = tmp_path / 'state' / 'seen'
+    path = tmp_path / 'state' / 'nested' / 'seen'
     ReplayWindow(path, now=lambda: NOW).admit('a', NOW, known=True)
-    assert mode(path) == 0o600 and mode(path.parent) == 0o700
+    assert mode(path) == 0o600 and mode(path.parent) == mode(path.parent.parent) == 0o700
