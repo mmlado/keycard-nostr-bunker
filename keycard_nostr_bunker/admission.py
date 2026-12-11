@@ -24,7 +24,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from .perms import Permissions
-from .state import DIR_MODE, FILE_MODE, StateDir, write_private
+from .state import FILE_MODE, StateDir, make_private_dir, write_private
 
 log = logging.getLogger(__name__)
 
@@ -228,7 +228,7 @@ class _Locks:
         with self._thread_lock:
             if self._depth == 0 and self._path is not None and fcntl is not None:
                 if self._fd is None:
-                    self._path.parent.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+                    make_private_dir(self._path.parent)
                     self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, FILE_MODE)
                 fcntl.flock(self._fd, fcntl.LOCK_EX)
             self._depth += 1
@@ -246,16 +246,19 @@ class Admission:
     State lives in the state directory: the secret, the clients and pending
     files, and a lock file shared with the CLI. Without one it stays in memory
     and the secret must be fixed. Clients in authorized get in without the secret;
-    the list is read once, so changing it takes a restart.
+    the list is read once, so changing it takes a restart. label, when given, names
+    the identity in the log.
     Safe to call from several threads.
     """
 
     def __init__(self, state: StateDir | None, secret: str = '', rotate: bool = False,
                  approver: Approver | None = None, authorized: Iterable[str] = (),
                  on_rotate: Callable[[], None] | None = None,
-                 now: Callable[[], float] = time.time):
+                 now: Callable[[], float] = time.time, label: str = ''):
         if rotate and secret:
             raise ValueError('a secret fixed in the config cannot rotate')
+        self._tag = f'[{label}] ' if label else ''
+        self._choose = f' --identity {label}' if label else ''
 
         self._secret = _Secret(secret, state.secret if state else None)
         self._clients = _RecordFile(state.clients if state else None)
@@ -294,7 +297,7 @@ class Admission:
             if record is None:
                 # Compare and rotate under one lock, so one URL admits one client.
                 if not self._secret.matches(secret):
-                    log.warning('connect from %s with a wrong secret', client)
+                    log.warning('%sconnect from %s with a wrong secret', self._tag, client)
                     raise AdmissionError('invalid secret')
                 if self._rotate:
                     self._secret.rotate()
@@ -309,16 +312,18 @@ class Admission:
         decision = True if self._approver is None else self._approver(client, record.perms)
         if decision is None:
             if parked:
-                log.warning('client %s waits for approval: keycard-nostr-bunker clients approve %s',
-                            client, client)
+                log.warning('%sclient %s waits for approval: '
+                            'keycard-nostr-bunker clients approve %s%s',
+                            self._tag, client, client, self._choose)
             raise AdmissionError('pending approval')
         with self._locks.held():
             self._pending.remove(client)
             if not decision:
-                log.warning('client %s refused', client)
+                log.warning('%sclient %s refused', self._tag, client)
                 raise AdmissionError('connection refused')
             self._clients.put(replace(record, since=int(self._now())))
-        log.info('client %s admitted, requested: %s', client, record.perms.describe())
+        log.info('%sclient %s admitted, requested: %s', self._tag, client,
+                 record.perms.describe())
         return 'ack'
 
     def clients(self) -> list[ClientRecord]:
@@ -346,7 +351,8 @@ class Admission:
             admitted = replace(record, since=int(self._now()))
             self._pending.remove(pubkey)
             self._clients.put(admitted)
-        log.info('client %s approved, requested: %s', pubkey, admitted.perms.describe())
+        log.info('%sclient %s approved, requested: %s', self._tag, pubkey,
+                 admitted.perms.describe())
         return admitted
 
     def revoke(self, pubkey: str) -> Revocation:

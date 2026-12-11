@@ -39,6 +39,8 @@ def mode(path):
 def test_template_holds_every_setting_with_the_defaults(tmp_path):
     data = tomllib.loads(template())
     for section in fields(Config):
+        if section.name == 'extra_identities':
+            continue
         keys = {f.name for f in fields(section.default_factory())}
         assert set(data[section.name]) == keys, section.name
     path = tmp_path / 'config.toml'
@@ -149,3 +151,42 @@ def test_leaving_writes_nothing(tmp_path):
     with pytest.raises(SetupCancelled):
         run_setup(path, 'wss://a.example', '1')
     assert list(tmp_path.iterdir()) == []
+
+
+AGENTS = ('[[identity]]\nname = "agent"\naccount = 1\nallowed_kinds = [1]\nrotate_secret = false\n'
+          '[[identity]]\nname = "bot"\naccount = 2\npolicy = "all"\nsecret = "mine"\n')
+
+
+def test_rerun_keeps_the_identities(tmp_path):
+    path = tmp_path / 'config.toml'
+    path.write_text('[signing]\nallowed_kinds = [1, 7]\n' + AGENTS)
+    path.chmod(0o600)
+    before = load_config(path).extra_identities
+    setup(path, answers('', '', '', '', '', ''), answers(), lambda text: None)
+    assert load_config(path).extra_identities == before
+    assert [identity.name for identity in before] == ['agent', 'bot']
+    assert path.read_text().endswith('\n' + AGENTS.replace('[[identity]]', '\n[[identity]]', 2)[1:])
+
+
+def test_the_identity_in_the_template_loads_once_uncommented(tmp_path):
+    text = template()
+    example = text[text.index('# [[identity]]'):]
+    uncommented = ''.join(line[2:] + '\n' for line in example.splitlines())
+    path = tmp_path / 'config.toml'
+    path.write_text(text + uncommented)
+    [agent] = load_config(path).extra_identities
+    assert agent.name == 'agent' and agent.key_path == "m/44'/1237'/1'/0/0"
+    assert agent.signing.allowed_kinds == [1, 7]
+    keys = {line.split(' = ')[0] for line in uncommented.splitlines() if ' = ' in line}
+    assert keys == {'name', 'account', 'policy', 'allowed_kinds'}
+
+
+def test_a_config_of_identities_only_is_not_a_first_setup(tmp_path):
+    path = tmp_path / 'config.toml'
+    path.write_text(AGENTS)
+    path.chmod(0o600)
+    ask = answers('', '', '', '', '', '')
+    setup(path, ask, answers(), lambda text: None)
+    cfg = load_config(path)
+    assert not cfg.keycard.trust_test_ca
+    assert [identity.name for identity in cfg.extra_identities] == ['agent', 'bot']

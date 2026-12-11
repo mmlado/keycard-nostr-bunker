@@ -35,7 +35,7 @@ async def ignore(event, url):
 
 @asynccontextmanager
 async def running(relay, on_request=ignore, since=lambda: SINCE, **delays):
-    conn = RelayConn(relay.url, PUBKEY, since, on_request, **{**FAST, **delays})
+    conn = RelayConn(relay.url, [PUBKEY], since, on_request, **{**FAST, **delays})
     conn.start()
     try:
         yield conn
