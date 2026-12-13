@@ -14,9 +14,12 @@ class StateDir:
     mode 0600, in a 0700 directory the bunker creates itself.
     """
 
-    def __init__(self, path: str | Path, signer_key_name: str = 'signer.key'):
+    def __init__(self, path: str | Path, signer_key_name: str = 'signer.key',
+                 outer: tuple[Path, ...] = ()):
         self.path = Path(path)
         self.signer_key = self.path / signer_key_name
+        # Whoever can write in one of these can replace this directory or a file in it.
+        self.dirs = (*outer, self.path)
 
     @classmethod
     def for_signer_key(cls, signer_key: str | Path) -> 'StateDir':
@@ -25,7 +28,8 @@ class StateDir:
 
     def identity(self, name: str) -> 'StateDir':
         """The state directory of the identity with this name, inside this one."""
-        return StateDir(self.path / 'identities' / name)
+        identities = self.path / 'identities'
+        return StateDir(identities / name, outer=(*self.dirs, identities))
 
     @property
     def secret(self) -> Path:
@@ -61,6 +65,13 @@ class StateDir:
 
     def open_to_others(self) -> bool:
         return self.path.is_dir() and bool(os.stat(self.path).st_mode & 0o077)
+
+    def writable_by_others(self) -> Path | None:
+        """The first of dirs that other users can write to, if any."""
+        for path in self.dirs:
+            if path.is_dir() and os.stat(path).st_mode & 0o022:
+                return path
+        return None
 
 
 def make_private_dir(path: Path) -> None:

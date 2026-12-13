@@ -37,6 +37,17 @@ def default_config() -> Path:
     return base / 'keycard-nostr-bunker' / 'config.toml'
 
 
+def refuse_if_writable(every: list[Identity]) -> bool:
+    """Log an error and return True if other users can write where an identity's state is."""
+    for identity in every:
+        path = identity.state.writable_by_others()
+        if path is not None:
+            log.error('%s holds the bunker\'s state but other users can write to it; '
+                      'run: chmod 700 %s', path, path)
+            return True
+    return False
+
+
 def warn_if_open(state: StateDir) -> None:
     """Report a state directory other users can enter; it may be shared, so leave it alone."""
     if state.open_to_others():
@@ -125,6 +136,8 @@ def manage_clients(cfg: Config, action: str, pubkey: str | None, name: str | Non
     except ValueError as e:
         log.error('%s', e)
         return 1
+    if refuse_if_writable(every):
+        return 1
     match action:
         case 'list':
             _rows(cfg, every, Admission.clients, 'No admitted clients')
@@ -202,6 +215,8 @@ def show_url_command(cfg: Config, name: str | None) -> int:
         identity = named(cfg, name or DEFAULT_IDENTITY)
     except ValueError as e:
         log.error('%s', e)
+        return 1
+    if refuse_if_writable([identity]):
         return 1
     if identity.bunker_key() is None:
         log.error('%s does not exist yet; run the bunker once first', identity.state.signer_key)
@@ -397,6 +412,9 @@ def init_config(path: Path, terminal: Terminal) -> int:
 
 def first_run(path: Path, terminal: Terminal) -> bool:
     """No config yet: ask in a terminal, otherwise write the template."""
+    # By default the config goes into the state directory.
+    if refuse_if_writable(identities(load_config(path))):
+        return False
     if terminal.interactive:
         print(f'No config yet at {path}; a few questions first.\n')
         return init_config(path, terminal) == 0
@@ -411,6 +429,8 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool, terminal: Terminal
     log.info('Config: %s', config_path.resolve())
     for identity in every:
         log.info('%sState: %s', identity.tag, identity.state.path)
+    if refuse_if_writable(every):
+        return 1
     if not cfg.relay.urls:
         log.error('No relay URLs configured')
         return 1

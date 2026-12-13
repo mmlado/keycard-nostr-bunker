@@ -1,12 +1,35 @@
 import stat
 import time
 
+import pytest
+
 from keycard_nostr_bunker.replay import ReplayWindow
 from keycard_nostr_bunker.state import StateDir, write_private
 
 
 def mode(path):
     return stat.S_IMODE(path.stat().st_mode)
+
+
+def unreadable_state(root):
+    """A default and an agent state directory, 0700, with files no one may read."""
+    for path in (root, root / 'identities', root / 'identities' / 'agent'):
+        path.mkdir(exist_ok=True)
+        path.chmod(0o700)
+        for name in ('signer.key', 'secret', 'clients', 'pending'):
+            (path / name).write_text('x\n')
+            (path / name).chmod(0)
+    return files(root)
+
+
+def files(root):
+    return {path: (path.stat().st_mode, path.stat().st_mtime_ns)
+            for path in root.rglob('*') if path.is_file()}
+
+
+def refusal(path):
+    return (f"{path} holds the bunker's state but other users can write to it; "
+            f'run: chmod 700 {path}')
 
 
 def test_write_private_is_atomic_and_private(tmp_path):
@@ -49,6 +72,30 @@ def test_open_to_others(tmp_path):
     private.mkdir(mode=0o700)
     assert not StateDir(private).open_to_others()
     assert not StateDir(tmp_path / 'missing').open_to_others()
+
+
+@pytest.mark.parametrize('dir_mode,writable', [
+    (0o770, True), (0o707, True), (0o1777, True), (0o750, False), (0o705, False), (0o700, False),
+], ids=oct)
+def test_a_state_directory_other_users_can_write_to_is_found(tmp_path, dir_mode, writable):
+    state = StateDir(tmp_path / 'state')
+    state.path.mkdir()
+    state.path.chmod(dir_mode)
+    assert state.writable_by_others() == (state.path if writable else None)
+    assert StateDir(tmp_path / 'missing').writable_by_others() is None
+
+
+def test_an_identity_s_state_can_be_replaced_from_each_directory_it_is_in(tmp_path):
+    default = StateDir(tmp_path / 'state')
+    agent = default.identity('agent')
+    unreadable_state(default.path)
+    assert agent.writable_by_others() is None
+    for path in (default.path, default.path / 'identities', agent.path):
+        path.chmod(0o770)
+        assert agent.writable_by_others() == path
+        path.chmod(0o700)
+    (default.path / 'identities').chmod(0o770)
+    assert default.writable_by_others() is None
 
 
 def test_an_identity_has_its_own_directory_inside(tmp_path):
