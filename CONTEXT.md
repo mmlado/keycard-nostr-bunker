@@ -53,3 +53,9 @@ _Avoid_: response event
 **Relay connection**:
 The bunker's link to one relay: one websocket with one subscription for request events, which reconnects and subscribes again on its own.
 _Avoid_: relay socket, relay client
+
+### Operator
+
+**Terminal**:
+Where the person running the bunker deals with it: the PIN prompt and the approval prompt are answered there, and the bunker URL is shown there and never in the logs. Asking needs input from a terminal, showing needs output to one, and setup needs both.
+_Avoid_: console, tty, interactive (that is setup's case only)

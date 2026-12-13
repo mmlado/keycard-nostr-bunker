@@ -1,10 +1,8 @@
 """The card PIN: where it comes from, and when it may be sent to a card."""
 
-import getpass
 import logging
 import os
 import secrets
-import sys
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -22,10 +20,6 @@ def six_digits(pin: str) -> bool:
     return len(pin) == 6 and pin.isascii() and pin.isdigit()
 
 
-def _terminal(text: str) -> str | None:
-    return getpass.getpass(text) if sys.stdin.isatty() else None
-
-
 class CardPin:
     """The user card's PIN for one run, and the cards that must not be sent it again."""
 
@@ -39,7 +33,7 @@ class CardPin:
     @classmethod
     def resolve(cls, config_pin: str, config_path: Path, state: StateDir, *,
                 environ: Mapping[str, str] = os.environ,
-                prompt: Callable[[str], str | None] = _terminal) -> 'CardPin':
+                prompt: Callable[[str], str | None]) -> 'CardPin':
         """Take the PIN from its first source; the only call that may ask for it."""
         pin, mark = _first_source(config_pin, config_path, environ, prompt)
         return cls(pin, mark, state.pin_rejected)

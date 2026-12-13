@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from relays import FakeRelay
+from terminals import headless
 from test_card import KEY_UID, PATH, PATH2, READER, SECKEY, SECKEY2, FakeCard
 
 from keycard_nostr_bunker import cli, envelope, nip04, schnorr
@@ -96,14 +97,14 @@ def serve(tmp_path, monkeypatch):
         every = identities(cfg)
         for identity in every:
             identity.make_bunker_key()
-        session, users = cli.open_card(cfg, path, every)
+        session, users = cli.open_card(cfg, path, every, headless())
         served = Served(path, cards)
 
         async def main():
             stop = asyncio.Event()
             task = asyncio.create_task(cli.run(cfg, list(zip(every, users)),
                                                relay_factory=FakeRelay.factory(served.relays),
-                                               stop=stop))
+                                               stop=stop, terminal=headless()))
             while not served.relays:
                 await asyncio.sleep(0)
             try:

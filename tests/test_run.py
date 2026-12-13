@@ -4,32 +4,24 @@ import asyncio
 import functools
 import itertools
 import logging
-import os
-import threading
+import re
 from types import SimpleNamespace
 
 import pytest
 from relays import FakeRelay, StandInRelay
+from terminals import Keyboard, Screen, approving, headless
 
 from keycard_nostr_bunker import cli, envelope
-from keycard_nostr_bunker.cli import TerminalApprover, run
+from keycard_nostr_bunker.cli import run
 from keycard_nostr_bunker.config import Config, IdentityConfig, SigningConfig
 from keycard_nostr_bunker.identity import Identity, identities
-from keycard_nostr_bunker.perms import Permissions
 from keycard_nostr_bunker.relay import RelayConn
 from keycard_nostr_bunker.replay import ReplayWindow
 from keycard_nostr_bunker.signer import SignerUnavailable, SoftwareSigner
+from keycard_nostr_bunker.terminal import Terminal
 
 USER = SoftwareSigner((3).to_bytes(32, 'big'))
 CLIENT = SoftwareSigner((2).to_bytes(32, 'big'))
-
-
-class Stdin:
-    def __init__(self, tty):
-        self.tty = tty
-
-    def isatty(self):
-        return self.tty
 
 
 def config(tmp_path, **connection):
@@ -49,13 +41,15 @@ def open_admission(cfg):
 def test_no_card_signs_with_its_own_key(tmp_path, monkeypatch, caplog):
     seen = {}
 
-    async def fake_run(cfg, served):
+    async def fake_run(cfg, served, terminal):
         [(identity, user)] = served
-        seen.update(transport=identity.bunker_key(), user=user)
+        seen.update(transport=identity.bunker_key(), user=user, terminal=terminal)
 
     monkeypatch.setattr(cli, 'run', fake_run)
-    assert cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=True) == 0
-    assert seen['user'].pubkey != seen['transport'].pubkey
+    terminal = headless()
+    assert cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=True,
+                          terminal=terminal) == 0
+    assert seen['user'].pubkey != seen['transport'].pubkey and seen['terminal'] is terminal
     assert 'No card: signing with a throwaway key made for this run' in caplog.messages
 
 
@@ -67,20 +61,22 @@ def fake_open_card(monkeypatch, user, raises=None):
         def stop(self):
             seen.stopped += 1
 
-    async def fake_run(cfg, served):
+    async def fake_run(cfg, served, terminal):
         assert not seen.stopped
         [(identity, user)] = served
         seen.served.append(user)
         if raises:
             raise raises
 
-    monkeypatch.setattr(cli, 'open_card', lambda cfg, path, every: (Session(), [user]))
+    monkeypatch.setattr(cli, 'open_card',
+                        lambda cfg, path, every, terminal: (Session(), [user]))
     monkeypatch.setattr(cli, 'run', fake_run)
     return seen
 
 
 def card_run(tmp_path):
-    return cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=False)
+    return cli.run_bunker(config(tmp_path), tmp_path / 'config.toml', no_card=False,
+                          terminal=headless())
 
 
 class Unknown:
@@ -132,16 +128,15 @@ def answer(transport, published):
     return envelope.unseal(event, CLIENT.ecdh(transport.pubkey))
 
 
-def serve(cfg, events, failing=()):
+def serve(cfg, events, failing=(), terminal=None):
     """Run the bunker, hand each event to the first relay, and stop."""
     keys, relays = serve_identities(
-        cfg, [lambda keys, make=make: make(keys['default']) for make in events], failing)
+        cfg, [lambda keys, make=make: make(keys['default']) for make in events], failing, terminal)
     return keys['default'], relays
 
 
 def test_each_relay_is_asked_for_request_events_to_the_bunker_key_since_the_replay_window(
         tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
     since = itertools.count(1000)
     monkeypatch.setattr(ReplayWindow, 'since', lambda self: next(since))
     monkeypatch.setattr(cli, 'RelayConn', functools.partial(RelayConn, reconnect_min=0.02))
@@ -153,7 +148,7 @@ def test_each_relay_is_asked_for_request_events_to_the_bunker_key_since_the_repl
         async with StandInRelay() as relay:
             cfg.relay.urls = [relay.url]
             stop = asyncio.Event()
-            task = asyncio.create_task(run(cfg, [(identity, USER)], stop=stop))
+            task = asyncio.create_task(run(cfg, [(identity, USER)], headless(), stop=stop))
             try:
                 first = await relay.next_message()
                 await relay.close()
@@ -169,8 +164,7 @@ def test_each_relay_is_asked_for_request_events_to_the_bunker_key_since_the_repl
     assert second == ['REQ', 'nip46', {**wanted, 'since': 1001}]
 
 
-def test_without_a_terminal_new_clients_wait(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_without_a_terminal_new_clients_wait(tmp_path):
     cfg = config(tmp_path, approve_clients=True)
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])])
@@ -178,9 +172,7 @@ def test_without_a_terminal_new_clients_wait(tmp_path, monkeypatch):
     assert [r.pubkey for r in open_admission(cfg).pending()] == [CLIENT.pubkey.hex()]
 
 
-def test_with_approval_turned_off_a_waiting_client_needs_a_current_url(tmp_path, monkeypatch,
-                                                                       caplog):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_with_approval_turned_off_a_waiting_client_needs_a_current_url(tmp_path, caplog):
     cfg = config(tmp_path, approve_clients=True, rotate_secret=True)
     secret = open_admission(cfg).secret
     connect = [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])]
@@ -193,36 +185,29 @@ def test_with_approval_turned_off_a_waiting_client_needs_a_current_url(tmp_path,
     assert not open_admission(cfg).admitted(CLIENT.pubkey.hex())
 
 
-@pytest.mark.parametrize('label,asks', [
-    ('', 'asks to connect.'),
-    ('agent', 'asks to connect to identity agent.'),
+@pytest.mark.parametrize('stdin,stdout,how', [
+    (True, False, 'a prompt here'),
+    (False, True, 'keycard-nostr-bunker clients approve <pubkey>'),
 ])
-def test_the_prompt_takes_the_code_from_stdin(monkeypatch, capsys, label, asks):
-    client = CLIENT.pubkey.hex()
-    read, write = os.pipe()
-    os.write(write, client[:4].encode() + b'\n')
-    os.close(write)
-    with os.fdopen(read) as stdin:
-        monkeypatch.setattr(cli.sys, 'stdin', stdin)
-        assert TerminalApprover(timeout=5)(client, Permissions(None), label=label)
-    assert f'\nClient {client} {asks}\n' in capsys.readouterr().out
+def test_the_log_says_how_new_clients_are_approved(tmp_path, caplog, stdin, stdout, how):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
+    serve(config(tmp_path, approve_clients=True), [],
+          terminal=Terminal(Keyboard(tty=stdin), Screen(tty=stdout)))
+    assert f'New clients need approval: {how}' in caplog.messages
 
 
-def test_in_a_terminal_the_prompt_decides(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=True))
-    asked = []
-    monkeypatch.setattr(TerminalApprover, '_ask', lambda self, client, perms, identity:
-                        asked.append((perms.describe(), identity)) or True)
+def test_in_a_terminal_the_prompt_decides(tmp_path):
+    terminal, screen = approving(tty=False)
     cfg = config(tmp_path, approve_clients=True)
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(
-        cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret, 'sign_event:1'])])
+        cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret, 'sign_event:1'])],
+        terminal=terminal)
     assert answer(transport, b.published)['result'] == 'ack'
-    assert asked == [('sign_event:1', '')]
+    assert screen.getvalue().count(' asks to connect.\nIt requests: sign_event:1\n') == 1
 
 
-def test_rotate_secret_rotates_and_announces(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_rotate_secret_rotates_and_announces(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
     cfg = config(tmp_path, rotate_secret=True)
     secret = open_admission(cfg).secret
@@ -232,41 +217,16 @@ def test_rotate_secret_rotates_and_announces(tmp_path, monkeypatch, caplog):
     assert 'Secret rotated' in caplog.text
 
 
-def test_announcements_wait_for_an_open_prompt(monkeypatch, capsys):
-    approver = TerminalApprover()
-    opened, answered = threading.Event(), threading.Event()
-
-    def ask(self, client, perms, identity):
-        print('PROMPT', flush=True)
-        opened.set()
-        answered.wait(5)
-        return True
-
-    monkeypatch.setattr(TerminalApprover, '_ask', ask)
-    worker = threading.Thread(target=approver, args=(CLIENT.pubkey.hex(), Permissions(None)))
-    worker.start()
-    assert opened.wait(5)
-    approver.announce('URL')
-    assert capsys.readouterr().out == 'PROMPT\n'
-    answered.set()
-    worker.join()
-    assert capsys.readouterr().out == 'URL\n'
-    approver.announce('NOW')
-    assert capsys.readouterr().out == 'NOW\n'
-
-
-def test_rotation_is_announced_through_the_prompt(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=True))
-    monkeypatch.setattr(cli.sys.stdout, 'isatty', lambda: True)
-    monkeypatch.setattr(TerminalApprover, '_ask', lambda self, client, perms, identity: True)
-    said = []
-    monkeypatch.setattr(TerminalApprover, 'announce', lambda self, text: said.append(text))
+def test_a_rotation_shows_the_new_url_at_the_terminal(tmp_path):
+    terminal, screen = approving()
     cfg = config(tmp_path, approve_clients=True, rotate_secret=True)
     secret = open_admission(cfg).secret
-    transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])])
+    transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])],
+                              terminal=terminal)
     assert answer(transport, b.published)['result'] == 'ack'
-    [text] = said
-    assert open_admission(cfg).secret in text and text.strip().startswith('bunker://')
+    shown, prompt = screen.getvalue().split('\nClient ')
+    assert shown.endswith(f'&secret={open_admission(cfg).secret}\n\n')
+    assert 'asks to connect.' in prompt
 
 
 def with_agent(cfg):
@@ -275,8 +235,11 @@ def with_agent(cfg):
     return cfg
 
 
-def serve_identities(cfg, events, failing=()):
-    """Run every identity of cfg, hand each event to the first relay, and stop."""
+def serve_identities(cfg, events, failing=(), terminal=None):
+    """Run every identity of cfg, hand each event to the first relay, and stop.
+
+    Without a terminal given, no one is at one.
+    """
     every = identities(cfg)
     keys = {identity.name: identity.make_bunker_key() for identity in every}
     relays = []
@@ -285,7 +248,8 @@ def serve_identities(cfg, events, failing=()):
         stop = asyncio.Event()
         task = asyncio.create_task(run(cfg, [(identity, USER) for identity in every],
                                        relay_factory=FakeRelay.factory(relays, failing),
-                                       stop=stop))
+                                       stop=stop,
+                                       terminal=headless() if terminal is None else terminal))
         while len(relays) < len(cfg.relay.urls):
             assert not task.done(), task.exception()
             await asyncio.sleep(0)
@@ -308,12 +272,12 @@ def test_no_card_gives_each_identity_its_own_throwaway_key(tmp_path, monkeypatch
     caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
     seen = []
 
-    async def fake_run(cfg, served):
+    async def fake_run(cfg, served, terminal):
         seen.extend(served)
 
     monkeypatch.setattr(cli, 'run', fake_run)
     cfg = with_agent(config(tmp_path))
-    assert cli.run_bunker(cfg, tmp_path / 'config.toml', no_card=True) == 0
+    assert cli.run_bunker(cfg, tmp_path / 'config.toml', no_card=True, terminal=headless()) == 0
     (default, user), (agent, agent_user) = seen
     assert (default.name, agent.name) == ('default', 'agent')
     keys = {user.pubkey, agent_user.pubkey, default.bunker_key().pubkey, agent.bunker_key().pubkey}
@@ -327,20 +291,20 @@ def test_no_card_gives_each_identity_its_own_throwaway_key(tmp_path, monkeypatch
 
 
 def test_an_identity_directory_open_to_others_is_reported(tmp_path, monkeypatch, caplog):
-    async def fake_run(cfg, served):
+    async def fake_run(cfg, served, terminal):
         pass
 
     monkeypatch.setattr(cli, 'run', fake_run)
     agent = tmp_path / 'identities' / 'agent'
     agent.mkdir(parents=True)
     agent.chmod(0o755)
-    assert cli.run_bunker(with_agent(config(tmp_path)), tmp_path / 'config.toml', no_card=True) == 0
+    assert cli.run_bunker(with_agent(config(tmp_path)), tmp_path / 'config.toml', no_card=True,
+                          terminal=headless()) == 0
     assert (f'{agent} is open to other users; the files in it are private, but run: '
             f'chmod 700 {agent}') in caplog.messages
 
 
-def test_the_waiting_clients_warning_names_the_identity_to_choose(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_the_waiting_clients_warning_names_the_identity_to_choose(tmp_path, caplog):
     cfg = with_agent(config(tmp_path, approve_clients=True))
     serve_identities(cfg, [connect('agent', cfg)])
     cfg.connection.approve_clients = False
@@ -351,8 +315,7 @@ def test_the_waiting_clients_warning_names_the_identity_to_choose(tmp_path, monk
             in caplog.messages)
 
 
-def test_every_identity_shares_the_replay_window_of_the_default_one(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_every_identity_shares_the_replay_window_of_the_default_one(tmp_path):
     cfg = with_agent(config(tmp_path))
     serve_identities(cfg, [connect('agent', cfg),
                            lambda keys: request(keys['agent'], 'ping', [])])
@@ -360,8 +323,7 @@ def test_every_identity_shares_the_replay_window_of_the_default_one(tmp_path, mo
     assert not (tmp_path / 'identities' / 'agent' / 'seen').exists()
 
 
-def test_an_identity_with_its_own_fixed_secret_admits_with_it_and_keeps_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_an_identity_with_its_own_fixed_secret_admits_with_it_and_keeps_it(tmp_path):
     cfg = config(tmp_path, rotate_secret=True)
     cfg.extra_identities = [IdentityConfig('agent', "m/44'/1237'/1'/0/0", cfg.signing, 'mine',
                                            False)]
@@ -374,8 +336,7 @@ def test_an_identity_with_its_own_fixed_secret_admits_with_it_and_keeps_it(tmp_p
     assert not (tmp_path / 'identities' / 'agent' / 'secret').exists()
 
 
-def test_a_fixed_secret_is_the_default_identity_s_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_a_fixed_secret_is_the_default_identity_s_only(tmp_path):
     cfg = with_agent(config(tmp_path, secret='fixed', rotate_secret=False))
 
     def connect_with_the_fixed_secret(name):
@@ -388,53 +349,47 @@ def test_a_fixed_secret_is_the_default_identity_s_only(tmp_path, monkeypatch):
     assert default['result'] == 'ack' and agent['error'] == 'invalid secret'
 
 
-def test_the_prompt_names_the_identity_when_there_are_several(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=True))
-    asked = []
-    monkeypatch.setattr(TerminalApprover, '_ask', lambda self, client, perms, identity:
-                        asked.append(identity) or True)
+def test_the_prompt_names_the_identity_when_there_are_several(tmp_path):
+    terminal, screen = approving(tty=False)
     cfg = with_agent(config(tmp_path, approve_clients=True))
-    keys, (a, b) = serve_identities(cfg, [connect('default', cfg), connect('agent', cfg)])
-    assert asked == ['default', 'agent']
+    keys, (a, b) = serve_identities(cfg, [connect('default', cfg), connect('agent', cfg)],
+                                    terminal=terminal)
+    assert re.findall(r'asks to connect to identity (\w+)\.', screen.getvalue()) == [
+        'default', 'agent']
     assert [answer(keys[name], [reply])['result']
             for name, reply in zip(('default', 'agent'), b.published)] == ['ack', 'ack']
 
 
-def test_a_rotation_shows_the_url_of_its_identity(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=True))
-    monkeypatch.setattr(cli.sys.stdout, 'isatty', lambda: True)
-    monkeypatch.setattr(TerminalApprover, '_ask', lambda self, client, perms, identity: True)
-    said = []
-    monkeypatch.setattr(TerminalApprover, 'announce', lambda self, text: said.append(text))
+def test_a_rotation_shows_the_url_of_its_identity(tmp_path):
+    terminal, screen = approving()
     cfg = with_agent(config(tmp_path, approve_clients=True, rotate_secret=True))
-    keys, _ = serve_identities(cfg, [connect('agent', cfg)])
-    [text] = said
+    keys, _ = serve_identities(cfg, [connect('agent', cfg)], terminal=terminal)
     secret = (tmp_path / 'identities' / 'agent' / 'secret').read_text().strip()
-    assert text == (f'\n[agent]\nbunker://{keys["agent"].pubkey.hex()}?relay=wss://a.example'
-                    f'&relay=wss://b.example&secret={secret}\n')
+    shown, _ = screen.getvalue().split('\nClient ')
+    assert shown.endswith(
+        f'\n[agent]\nbunker://{keys["agent"].pubkey.hex()}?relay=wss://a.example'
+        f'&relay=wss://b.example&secret={secret}\n\n')
 
 
-def test_at_start_each_url_on_a_terminal_is_headed_by_its_identity(
-        tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
-    monkeypatch.setattr(cli.sys.stdout, 'isatty', lambda: True)
+def test_at_start_each_url_on_a_terminal_is_headed_by_its_identity(tmp_path):
+    screen = Screen()
     cfg = with_agent(config(tmp_path, rotate_secret=False))
-    keys, _ = serve_identities(cfg, [])
+    keys, _ = serve_identities(cfg, [], terminal=Terminal(Keyboard(tty=False), screen))
     secrets = {i.name: i.admission().secret for i in identities(cfg)}
     relays = 'relay=wss://a.example&relay=wss://b.example'
-    assert capsys.readouterr().out == ''.join(
+    assert screen.getvalue() == ''.join(
         f'\n[{name}]\nbunker://{keys[name].pubkey.hex()}?{relays}&secret={secrets[name]}\n\n'
         for name in ('default', 'agent'))
 
 
-def test_off_a_terminal_no_url_is_printed_at_start(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
-    serve_identities(with_agent(config(tmp_path)), [])
-    assert capsys.readouterr().out == ''
+def test_off_a_terminal_no_url_is_printed_at_start(tmp_path, capsys):
+    screen = Screen(tty=False)
+    serve_identities(with_agent(config(tmp_path)), [],
+                     terminal=Terminal(Keyboard(tty=False), screen))
+    assert screen.getvalue() == '' and capsys.readouterr().out == ''
 
 
-def test_each_relay_is_asked_for_the_request_events_of_every_identity(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_each_relay_is_asked_for_the_request_events_of_every_identity(tmp_path):
     cfg = with_agent(config(tmp_path))
     every = identities(cfg)
 
@@ -442,7 +397,7 @@ def test_each_relay_is_asked_for_the_request_events_of_every_identity(tmp_path, 
         async with StandInRelay() as relay:
             cfg.relay.urls = [relay.url]
             stop = asyncio.Event()
-            task = asyncio.create_task(run(cfg, [(i, USER) for i in every], stop=stop))
+            task = asyncio.create_task(run(cfg, [(i, USER) for i in every], headless(), stop=stop))
             try:
                 return await relay.next_message()
             finally:
@@ -458,14 +413,14 @@ def test_two_identities_with_one_bunker_key_do_not_start(tmp_path, monkeypatch, 
     cfg = with_agent(config(tmp_path))
     default, agent = identities(cfg)
     default.make_bunker_key().save(agent.state.signer_key)
-    assert cli.run_bunker(cfg, tmp_path / 'config.toml', no_card=True) == 1
+    assert cli.run_bunker(cfg, tmp_path / 'config.toml', no_card=True,
+                          terminal=headless()) == 1
     assert caplog.messages[-1] == (
         f'{default.state.signer_key} and {agent.state.signer_key} are the same bunker key, so '
         'one was copied; delete the copy with the secret, clients and pending next to it')
 
 
-def test_each_identity_rotates_as_its_own_config_says(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.sys, 'stdin', Stdin(tty=False))
+def test_each_identity_rotates_as_its_own_config_says(tmp_path):
     cfg = config(tmp_path, rotate_secret=False)
     cfg.extra_identities = [IdentityConfig('agent', "m/44'/1237'/1'/0/0", cfg.signing, '', True),
                             IdentityConfig('bot', "m/44'/1237'/2'/0/0", cfg.signing, '', False)]
