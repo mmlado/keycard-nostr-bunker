@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from terminals import Keyboard, Screen, headless
+from test_state import files, refusal, unreadable_state
 
 from keycard_nostr_bunker import cli
 from keycard_nostr_bunker.admission import Admission, AdmissionError, defer
@@ -192,11 +193,12 @@ def test_tracebacks_keep_their_lines_but_not_escapes():
 def no_config(tmp_path, monkeypatch):
     """The default config location, empty: a first run."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'home' / '.config'))
     started = []
     monkeypatch.setattr(cli, 'run_bunker',
                         lambda cfg, path, no_card, terminal: started.append(cfg) or 0)
-    return tmp_path / 'xdg' / 'keycard-nostr-bunker' / 'config.toml', started
+    return tmp_path / 'home' / '.config' / 'keycard-nostr-bunker' / 'config.toml', started
 
 
 @pytest.mark.parametrize('stdin,stdout', [(False, False), (True, False), (False, True)])
@@ -224,6 +226,19 @@ def test_cancelled_first_run_does_not_start(no_config, monkeypatch):
     monkeypatch.setattr(cli, 'setup', cancel)
     assert main(['run'], terminal=Terminal(Keyboard(), Screen())) == 1
     assert started == [] and not path.exists()
+
+
+@pytest.mark.parametrize('dir_mode', [0o770, 0o707, 0o1777], ids=oct)
+@pytest.mark.parametrize('tty', [False, True])
+def test_a_first_run_writes_nothing_where_others_can_write(no_config, monkeypatch, caplog,
+                                                           dir_mode, tty):
+    path, started = no_config
+    monkeypatch.setattr(cli, 'setup', lambda p: pytest.fail('asked'))
+    path.parent.mkdir(parents=True)
+    path.parent.chmod(dir_mode)
+    assert main([], terminal=Terminal(Keyboard(tty=tty), Screen(tty=tty))) == 1
+    assert caplog.messages[-1] == refusal(path.parent)
+    assert started == [] and list(path.parent.iterdir()) == []
 
 
 def test_other_commands_need_a_config(no_config, caplog):
@@ -412,6 +427,43 @@ def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
 
 AGENT = '[[identity]]\nname = "agent"\naccount = 1\n'
 OTHER = 'cd' * 32
+
+AGENT_COMMANDS = [['url', '--identity', 'agent'], ['clients', 'list'], ['clients', 'pending'],
+                  ['clients', 'approve', PUBKEY], ['clients', 'revoke', PUBKEY],
+                  ['clients', 'list', '--identity', 'agent']]
+
+
+@pytest.mark.parametrize('dir_mode', [0o770, 0o707, 0o1777], ids=oct)
+@pytest.mark.parametrize('where,argv', [
+    *(('', argv) for argv in [['url'], *AGENT_COMMANDS]),
+    *(('identities', argv) for argv in AGENT_COMMANDS),
+    *(('identities/agent', argv) for argv in AGENT_COMMANDS),
+])
+def test_url_and_clients_refuse_a_state_directory_others_can_write_to(tmp_path, caplog, dir_mode,
+                                                                      where, argv):
+    state = tmp_path / 'state'
+    before = unreadable_state(state)
+    path = tmp_path / 'config.toml'
+    path.write_text(f'[signer]\nkey_file = "{state}/signer.key"\n'
+                    f'[relay]\nurls = ["wss://r"]\n{AGENT}')
+    path.chmod(0o600)
+    (state / where).chmod(dir_mode)
+    assert main([*argv, '-c', str(path)]) == 1
+    assert caplog.messages[-1] == refusal(state / where)
+    assert files(state) == before
+
+
+@pytest.mark.parametrize('where', ['identities', 'identities/agent'])
+def test_url_and_clients_of_the_default_identity_ignore_the_directories_of_others(tmp_path,
+                                                                                  capsys, where):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n' + AGENT)
+    SoftwareSigner.generate().save(tmp_path / 'signer.key')
+    (tmp_path / where).mkdir(parents=True)
+    (tmp_path / where).chmod(0o770)
+    assert main(['url', *c]) == 0
+    assert capsys.readouterr().out.startswith('bunker://')
+    assert main(['clients', 'list', '--identity', 'default', *c]) == 0
+    assert capsys.readouterr().out == 'No admitted clients\n'
 
 
 def test_identity_is_an_option_of_url_and_the_clients_commands():

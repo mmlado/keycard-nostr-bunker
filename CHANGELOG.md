@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `pin.rejected` no longer holds a hash of the refused PIN, which could be brute-forced offline from the state directory. It holds the card's key UID and where the PIN came from; a record in the old format is deleted at start (#17)
 - With `approve_clients` off, a client still in `pending` from a run with it on needs the current secret, as any new client does; it was admitted with any secret or none. The bunker warns at start when clients are waiting and approval is off (#18)
+- The bunker does not start when other users can write to its state directory or, for an identity from `[[identity]]`, to `identities/` in it or to that identity's directory; `url` and `clients` refuse too when an identity whose files they would read keeps them in or below such a directory. Other users could replace `signer.key`, `secret` or `clients` there. A state directory they can only enter or read still gets a warning (#59)
 - The text of a card error the bunker does not expect no longer reaches clients, where it could hold a path of the state directory. Clients get `Keycard refused: unexpected error; see the bunker's log` and the log keeps the detail; an untrusted card is refused with its own message (#23)
 
 ### Changed

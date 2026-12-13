@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from relays import FakeRelay, StandInRelay
 from terminals import Keyboard, Screen, approving, headless
+from test_state import files, refusal, unreadable_state
 
 from keycard_nostr_bunker import cli, envelope
 from keycard_nostr_bunker.cli import run
@@ -290,18 +291,53 @@ def test_no_card_gives_each_identity_its_own_throwaway_key(tmp_path, monkeypatch
         assert line in caplog.messages, line
 
 
-def test_an_identity_directory_open_to_others_is_reported(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize('dir_mode', [0o755, 0o750, 0o705], ids=oct)
+@pytest.mark.parametrize('where', ['', 'identities/agent'])
+def test_a_state_directory_others_can_enter_is_reported(tmp_path, monkeypatch, caplog, dir_mode,
+                                                        where):
     async def fake_run(cfg, served, terminal):
         pass
 
     monkeypatch.setattr(cli, 'run', fake_run)
-    agent = tmp_path / 'identities' / 'agent'
-    agent.mkdir(parents=True)
-    agent.chmod(0o755)
+    shared = tmp_path / where
+    shared.mkdir(parents=True, exist_ok=True)
+    shared.chmod(dir_mode)
     assert cli.run_bunker(with_agent(config(tmp_path)), tmp_path / 'config.toml', no_card=True,
                           terminal=headless()) == 0
-    assert (f'{agent} is open to other users; the files in it are private, but run: '
-            f'chmod 700 {agent}') in caplog.messages
+    assert (f'{shared} is open to other users; the files in it are private, but run: '
+            f'chmod 700 {shared}') in caplog.messages
+
+
+def never_run(cfg, served, terminal):
+    pytest.fail('the bunker started')
+
+
+@pytest.mark.parametrize('dir_mode', [0o770, 0o707, 0o1777], ids=oct)
+@pytest.mark.parametrize('where,agent', [('', False), ('', True), ('identities', True),
+                                         ('identities/agent', True)])
+def test_run_refuses_a_state_directory_others_can_write_to(tmp_path, monkeypatch, caplog,
+                                                           dir_mode, where, agent):
+    monkeypatch.setattr(cli, 'run', never_run)
+    state = tmp_path / 'state'
+    before = unreadable_state(state)
+    (state / where).chmod(dir_mode)
+    cfg = with_agent(config(state)) if agent else config(state)
+    assert cli.run_bunker(cfg, tmp_path / 'config.toml', no_card=True, terminal=headless()) == 1
+    assert caplog.records[-1].levelname == 'ERROR'
+    assert caplog.messages[-1] == refusal(state / where)
+    assert files(state) == before
+
+
+def test_run_refuses_a_writable_identities_directory_before_the_identity_has_one(
+        tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(cli, 'run', never_run)
+    state = tmp_path / 'state'
+    (state / 'identities').mkdir(parents=True)
+    (state / 'identities').chmod(0o770)
+    assert cli.run_bunker(with_agent(config(state)), tmp_path / 'config.toml', no_card=True,
+                          terminal=headless()) == 1
+    assert caplog.messages[-1] == refusal(state / 'identities')
+    assert list(state.rglob('*')) == [state / 'identities']
 
 
 def test_the_waiting_clients_warning_names_the_identity_to_choose(tmp_path, caplog):
