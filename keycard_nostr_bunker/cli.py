@@ -1,35 +1,30 @@
 import argparse
 import asyncio
-import functools
 import logging
 import os
-import select
 import signal
 import subprocess
 import sys
-import termios
-import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, service
-from .admission import CONFIG, Admission, AdmissionError, Approver, ClientRecord, defer
+from .admission import CONFIG, Admission, AdmissionError, Approver, ClientRecord
 from .card import CardError, CardIdentity, CardSession, list_readers
 from .config import DEFAULT_IDENTITY, Config, load_config
 from .configure import SetupCancelled, setup, write_template
 from .identity import Identity, identities, named
 from .nip46 import Bunker, Router
-from .perms import Permissions
 from .pin import CardPin, service_pin_problem
 from .relay import OnRequest, Relay, RelayConn, RelayFactory, RelayPool
 from .signer import Signer, SignerUnavailable, SoftwareSigner
 from .replay import ReplayWindow
 from .state import StateDir
+from .terminal import Terminal
 
 log = logging.getLogger('keycard_nostr_bunker')
 
-APPROVAL_TIMEOUT = 60
 LOG_FORMAT = '%(asctime)s [%(levelname)s] %(message)s'
 LOCAL_CONFIG = Path('config.toml')
 
@@ -49,12 +44,9 @@ def warn_if_open(state: StateDir) -> None:
                     'chmod 700 %s', state.path, state.path)
 
 
-def show_url(identity: Identity, url: str, reason: str,
-             say: Callable[[str], None] = print) -> None:
-    """Print the URL on a terminal only; it carries the secret and logs persist."""
-    if sys.stdout.isatty():
-        say(f'\n{identity.tag.strip()}\n{url}\n' if identity.label else f'\n{url}\n')
-    else:
+def show_url(identity: Identity, url: str, reason: str, terminal: Terminal) -> None:
+    """Show the URL on a terminal only; it carries the secret and logs persist."""
+    if not terminal.show(f'\n{identity.tag.strip()}\n{url}\n' if identity.label else f'\n{url}\n'):
         log.info('%s%s; run "keycard-nostr-bunker url%s" to show the bunker URL',
                  identity.tag, reason, _choose(identity))
 
@@ -82,63 +74,6 @@ class EscapingFormatter(logging.Formatter):
 
 def _escape(text: str, keep: str) -> str:
     return ''.join(c if c.isprintable() or c in keep else repr(c)[1:-1] for c in text)
-
-
-class TerminalApprover:
-    """Asks at the terminal. A client that arrives while a prompt is open stays pending.
-
-    Other text for the terminal goes through announce, so it never lands inside
-    an open prompt.
-    """
-
-    def __init__(self, timeout: float = APPROVAL_TIMEOUT):
-        self._timeout = timeout
-        self._busy = threading.Lock()
-        self._out = threading.Lock()
-        self._prompting = False
-        self._held: list[str] = []
-
-    def announce(self, text: str) -> None:
-        """Print now, or as soon as the open prompt has its answer."""
-        with self._out:
-            if self._prompting:
-                self._held.append(text)
-            else:
-                print(text, flush=True)
-
-    def __call__(self, client: str, perms: Permissions, label: str = '') -> bool | None:
-        if not self._busy.acquire(blocking=False):
-            return None
-        try:
-            with self._out:
-                self._prompting = True
-            try:
-                return self._ask(client, perms, label)
-            finally:
-                with self._out:
-                    self._prompting = False
-                    held, self._held = self._held, []
-                    for text in held:
-                        print(text, flush=True)
-        finally:
-            self._busy.release()
-
-    def _ask(self, client: str, perms: Permissions, label: str) -> bool:
-        code = client[:4]
-        fd = sys.stdin.fileno()
-        try:
-            termios.tcflush(fd, termios.TCIFLUSH)
-        except (termios.error, OSError):
-            pass
-        to = f' to identity {label}' if label else ''
-        print(f'\nClient {client} asks to connect{to}.\nIt requests: {perms.describe()}\n'
-              f'Type {code} to approve, anything else to refuse: ', end='', flush=True)
-        ready, _, _ = select.select([sys.stdin], [], [], self._timeout)
-        if not ready:
-            print('\nNo answer, refused', flush=True)
-            return False
-        answer = os.read(fd, 1024).decode(errors='replace').partition('\n')[0].strip()
-        return answer == code
 
 
 def pubkey_arg(value: str) -> str:
@@ -275,10 +210,11 @@ def show_url_command(cfg: Config, name: str | None) -> int:
     return 0
 
 
-def open_card(cfg: Config, config_path: Path,
-              every: list[Identity]) -> tuple[CardSession, list[CardIdentity]]:
+def open_card(cfg: Config, config_path: Path, every: list[Identity],
+              terminal: Terminal) -> tuple[CardSession, list[CardIdentity]]:
     """One card session for every identity; the PIN record stays with the default identity."""
-    pin = CardPin.resolve(cfg.keycard.pin, config_path, Identity(cfg).state)
+    pin = CardPin.resolve(cfg.keycard.pin, config_path, Identity(cfg).state,
+                          prompt=terminal.ask_hidden)
     session = CardSession(cfg.keycard, pin)
     users = [session.add_identity(identity.key_path, identity.state.user_pubkey, identity.label)
              for identity in every]
@@ -291,12 +227,9 @@ def open_card(cfg: Config, config_path: Path,
 
 
 def _bunker(identity: Identity, user: Signer, approver: Approver | None,
-            say: Callable[[str], None], replay: ReplayWindow) -> Bunker:
-    if isinstance(approver, TerminalApprover) and identity.label:
-        approver = functools.partial(approver, label=identity.label)
-
+            terminal: Terminal, replay: ReplayWindow) -> Bunker:
     def rotated() -> None:
-        show_url(identity, identity.url(admission), 'Secret rotated', say)
+        show_url(identity, identity.url(admission), 'Secret rotated', terminal)
 
     admission = identity.admission(approver, on_rotate=rotated)
     log.info('%sAdmitted clients: %d', identity.tag, len(admission.clients()))
@@ -309,25 +242,24 @@ def _bunker(identity: Identity, user: Signer, approver: Approver | None,
                   identity.label, identity.kinds_setting)
 
 
-async def run(cfg: Config, served: list[tuple[Identity, Signer]],
+async def run(cfg: Config, served: list[tuple[Identity, Signer]], terminal: Terminal,
               relay_factory: RelayFactory | None = None,
               stop: asyncio.Event | None = None) -> None:
     """Serve requests until stop is set; without a stop event, until SIGINT or SIGTERM.
 
     served pairs each identity with the key that signs for it.
     """
-    approver: Approver | None = None
-    if cfg.connection.approve_clients:
-        interactive = sys.stdin.isatty()
-        approver = TerminalApprover() if interactive else defer
-        how = 'a prompt here' if interactive else 'keycard-nostr-bunker clients approve <pubkey>'
+    approve = cfg.connection.approve_clients
+    if approve:
+        how = 'a prompt here' if terminal.asks else 'keycard-nostr-bunker clients approve <pubkey>'
         log.info('New clients need approval: %s', how)
 
-    say = approver.announce if isinstance(approver, TerminalApprover) else print
     # One window for all: it goes by event id, which no two identities share.
     replay = ReplayWindow(Identity(cfg).state.seen)
-    bunkers = [(identity, _bunker(identity, user, approver, say, replay))
-               for identity, user in served]
+    bunkers = []
+    for identity, user in served:
+        approver = terminal.approver(identity.label) if approve else None
+        bunkers.append((identity, _bunker(identity, user, approver, terminal, replay)))
     router = Router([bunker for _, bunker in bunkers])
 
     def connect_relay(url: str, on_request: OnRequest) -> Relay:
@@ -342,7 +274,7 @@ async def run(cfg: Config, served: list[tuple[Identity, Signer]],
     pool.start()
 
     for identity, bunker in bunkers:
-        show_url(identity, identity.url(bunker.admission), 'Bunker ready')
+        show_url(identity, identity.url(bunker.admission), 'Bunker ready', terminal)
     try:
         await stop.wait()
     finally:
@@ -395,8 +327,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, terminal: Terminal | None = None) -> int:
     args = build_parser().parse_args(argv)
+    terminal = Terminal() if terminal is None else terminal
     command = args.command or 'run'
     action = getattr(args, 'action', None)
     explicit = hasattr(args, 'config')
@@ -421,16 +354,16 @@ def main(argv: list[str] | None = None) -> int:
         return uninstall_service()
 
     if command == 'init':
-        if init_config(config_path):
+        if init_config(config_path, terminal):
             return 1
         print('Start the bunker with `keycard-nostr-bunker`; `keycard-nostr-bunker url` '
               'prints the URL for a client.')
         return 0
     if not config_path.exists():
-        if command != 'run' or (explicit and not interactive()):
+        if command != 'run' or (explicit and not terminal.interactive):
             log.error('%s does not exist; run `keycard-nostr-bunker init` to write it', config_path)
             return 1
-        if not first_run(config_path):
+        if not first_run(config_path, terminal):
             return 1
     try:
         cfg = load_config(config_path)
@@ -444,15 +377,11 @@ def main(argv: list[str] | None = None) -> int:
         return manage_clients(cfg, args.action, getattr(args, 'pubkey', None), name)
     if command == 'url':
         return show_url_command(cfg, name)
-    return run_bunker(cfg, config_path, getattr(args, 'no_card', False))
+    return run_bunker(cfg, config_path, getattr(args, 'no_card', False), terminal)
 
 
-def interactive() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
-
-
-def init_config(path: Path) -> int:
-    if not interactive():
+def init_config(path: Path, terminal: Terminal) -> int:
+    if not terminal.interactive:
         log.error('init asks questions, so it needs a terminal')
         return 1
     try:
@@ -466,18 +395,18 @@ def init_config(path: Path) -> int:
     return 0
 
 
-def first_run(path: Path) -> bool:
+def first_run(path: Path, terminal: Terminal) -> bool:
     """No config yet: ask in a terminal, otherwise write the template."""
-    if interactive():
+    if terminal.interactive:
         print(f'No config yet at {path}; a few questions first.\n')
-        return init_config(path) == 0
+        return init_config(path, terminal) == 0
     write_template(path)
     log.warning('No config found; wrote the default one to %s. Edit it, or run '
                 '`keycard-nostr-bunker init` in a terminal', path)
     return True
 
 
-def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
+def run_bunker(cfg: Config, config_path: Path, no_card: bool, terminal: Terminal) -> int:
     every = identities(cfg)
     log.info('Config: %s', config_path.resolve())
     for identity in every:
@@ -509,7 +438,7 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
                     'No card: signing with throwaway keys made for this run, one per identity')
     else:
         try:
-            session, cards = open_card(cfg, config_path, every)
+            session, cards = open_card(cfg, config_path, every, terminal)
         except CardError as e:
             log.error('Keycard: %s', e)
             return 1
@@ -523,7 +452,7 @@ def run_bunker(cfg: Config, config_path: Path, no_card: bool) -> int:
             signing = identity.signing
             log.info('%sSigning policy: %s', identity.tag, signing.policy
                      if signing.policy == 'all' else f'allowed_kinds {signing.allowed_kinds}')
-        asyncio.run(run(cfg, list(zip(every, users))))
+        asyncio.run(run(cfg, list(zip(every, users)), terminal=terminal))
     finally:
         if session is not None:
             session.stop()

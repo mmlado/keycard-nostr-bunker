@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from terminals import Keyboard, Screen, headless
 
 from keycard_nostr_bunker import cli
 from keycard_nostr_bunker.admission import Admission, AdmissionError, defer
@@ -13,6 +14,7 @@ from keycard_nostr_bunker.configure import SetupCancelled
 from keycard_nostr_bunker.identity import Identity, identities
 from keycard_nostr_bunker.state import StateDir
 from keycard_nostr_bunker.signer import SoftwareSigner
+from keycard_nostr_bunker.terminal import Terminal
 
 PUBKEY = 'ab' * 32
 
@@ -93,6 +95,15 @@ def test_approve_refuses_a_client_that_never_asked(tmp_path, capsys):
     assert capsys.readouterr().out.strip() == 'No admitted clients'
 
 
+@pytest.mark.parametrize('stream', ['stdin', 'stdout'])
+def test_commands_that_ask_nothing_run_with_stdin_or_stdout_closed(tmp_path, monkeypatch, stream):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n')
+    SoftwareSigner.generate().save(tmp_path / 'signer.key')
+    monkeypatch.setattr(sys, stream, None)
+    assert main(['url', *c]) == 0
+    assert main(['clients', 'list', *c]) == 0
+
+
 def test_revoke_rotates_the_generated_secret(tmp_path, capsys):
     c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n')
     SoftwareSigner.generate().save(tmp_path / 'signer.key')
@@ -123,6 +134,15 @@ def test_url_needs_a_signer_key(tmp_path, caplog):
 def test_explicit_missing_config_is_an_error(tmp_path, caplog):
     assert main(['clients', 'list', '-c', str(tmp_path / 'nope.toml')]) == 1
     assert 'does not exist' in caplog.text
+
+
+@pytest.mark.parametrize('stdin,stdout', [(True, False), (False, True), (False, False)])
+def test_run_with_a_missing_named_config_needs_setup_at_a_terminal(tmp_path, caplog, stdin,
+                                                                   stdout):
+    path = tmp_path / 'nope.toml'
+    terminal = Terminal(Keyboard(tty=stdin), Screen(tty=stdout))
+    assert main(['run', '-c', str(path)], terminal=terminal) == 1
+    assert 'does not exist' in caplog.text and not path.exists()
 
 
 def test_bad_config_reported(tmp_path, caplog):
@@ -174,35 +194,36 @@ def no_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
     started = []
-    monkeypatch.setattr(cli, 'run_bunker', lambda cfg, path, no_card: started.append(cfg) or 0)
+    monkeypatch.setattr(cli, 'run_bunker',
+                        lambda cfg, path, no_card, terminal: started.append(cfg) or 0)
     return tmp_path / 'xdg' / 'keycard-nostr-bunker' / 'config.toml', started
 
 
-def test_first_run_without_a_terminal_writes_the_template(no_config, caplog):
+@pytest.mark.parametrize('stdin,stdout', [(False, False), (True, False), (False, True)])
+def test_first_run_without_a_terminal_writes_the_template(no_config, caplog, stdin, stdout):
     path, started = no_config
-    assert main([]) == 0
+    assert main([], terminal=Terminal(Keyboard(tty=stdin), Screen(tty=stdout))) == 0
     assert 'wrote the default one' in caplog.text and path.exists()
     assert started[0].relay.urls == ['wss://nos.lol', 'wss://relay.primal.net']
 
 
 def test_first_run_in_a_terminal_asks(no_config, monkeypatch):
     path, started = no_config
-    monkeypatch.setattr(cli, 'interactive', lambda: True)
     monkeypatch.setattr(cli, 'setup', lambda p: p.parent.mkdir(parents=True) or
                         p.write_text('[connection]\napprove_clients = true\n'))
-    assert main(['run']) == 0
+    assert main(['run'], terminal=Terminal(Keyboard(), Screen())) == 0
     assert started[0].connection.approve_clients
 
 
 def test_cancelled_first_run_does_not_start(no_config, monkeypatch):
     path, started = no_config
-    monkeypatch.setattr(cli, 'interactive', lambda: True)
 
     def cancel(p):
         raise SetupCancelled()
 
     monkeypatch.setattr(cli, 'setup', cancel)
-    assert main(['run']) == 1 and started == [] and not path.exists()
+    assert main(['run'], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert started == [] and not path.exists()
 
 
 def test_other_commands_need_a_config(no_config, caplog):
@@ -211,8 +232,9 @@ def test_other_commands_need_a_config(no_config, caplog):
     assert 'run `keycard-nostr-bunker init`' in caplog.text and not path.exists()
 
 
-def test_init_needs_a_terminal(no_config, caplog):
-    assert main(['init']) == 1
+@pytest.mark.parametrize('stdin,stdout', [(True, False), (False, True)])
+def test_init_needs_a_terminal(no_config, caplog, stdin, stdout):
+    assert main(['init'], terminal=Terminal(Keyboard(tty=stdin), Screen(tty=stdout))) == 1
     assert 'needs a terminal' in caplog.text
 
 
@@ -274,15 +296,13 @@ def test_a_start_without_a_pin_source_stops_before_the_relays(tmp_path, monkeypa
     c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n')
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(isatty=lambda: False))
 
     def unreachable(*args, **kwargs):
         pytest.fail('went past the PIN without one')
 
-    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', unreachable)
     monkeypatch.setattr(cli, 'CardSession', unreachable)
     monkeypatch.setattr(cli, 'run', unreachable)
-    assert main(['run', *c]) == 1
+    assert main(['run', *c], terminal=headless(hidden=unreachable)) == 1
     assert caplog.messages[-1] == ('Keycard: no PIN: set keycard.pin, KEYCARD_NOSTR_BUNKER_PIN, '
                                    'or a systemd credential named pin')
 
@@ -294,15 +314,13 @@ def test_a_start_with_a_pin_of_five_digits_stops_before_the_relays(tmp_path, mon
     transport.save(tmp_path / 'signer.key')
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(isatty=lambda: False))
 
     def unreachable(*args, **kwargs):
         pytest.fail('went past a PIN that is not six digits')
 
-    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', unreachable)
     monkeypatch.setattr(cli, 'CardSession', unreachable)
     monkeypatch.setattr(cli, 'run', unreachable)
-    assert main(['run', *c]) == 1
+    assert main(['run', *c], terminal=headless(hidden=unreachable)) == 1
     assert caplog.messages[-1] == ('Keycard: the PIN in keycard.pin is not six digits, 0 to 9; '
                                    'nothing was sent to the card')
     out = capsys.readouterr()
@@ -338,15 +356,28 @@ def test_open_card_takes_the_pin_from_the_config(tmp_path, monkeypatch):
     c = config(tmp_path, '[keycard]\npin = "123456"\n')
     for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass',
-                        lambda text: pytest.fail('asked for the PIN'))
     seen = fake_session(monkeypatch)
     path = cli.Path(c[1])
     cfg = cli.load_config(path)
-    cli.open_card(cfg, path, [Identity(cfg)])
+    asked = Terminal(Keyboard(), Screen(), hidden=lambda text: pytest.fail('asked for the PIN'))
+    cli.open_card(cfg, path, [Identity(cfg)], asked)
     tried = []
     seen.pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
     assert tried == ['123456']
+
+
+def test_open_card_asks_at_the_terminal_when_no_source_has_the_pin(tmp_path, monkeypatch):
+    c = config(tmp_path)
+    for name in ('KEYCARD_NOSTR_BUNKER_PIN', 'CREDENTIALS_DIRECTORY'):
+        monkeypatch.delenv(name, raising=False)
+    seen = fake_session(monkeypatch)
+    path = cli.Path(c[1])
+    cfg = cli.load_config(path)
+    typed = Terminal(Keyboard(), Screen(tty=False), hidden=lambda text: '654321')
+    cli.open_card(cfg, path, [Identity(cfg)], typed)
+    tried = []
+    seen.pins[0].unlock(b'\x01' * 32, 3, lambda pin: tried.append(pin) or True)
+    assert tried == ['654321']
 
 
 def test_open_card_serves_the_configured_key_path_from_user_pubkey(tmp_path, monkeypatch):
@@ -356,7 +387,7 @@ def test_open_card_serves_the_configured_key_path_from_user_pubkey(tmp_path, mon
         monkeypatch.delenv(name, raising=False)
     seen = fake_session(monkeypatch)
     cfg = cli.load_config(cli.Path(c[1]))
-    session, users = cli.open_card(cfg, cli.Path(c[1]), [Identity(cfg)])
+    session, users = cli.open_card(cfg, cli.Path(c[1]), [Identity(cfg)], headless())
     assert seen.calls == [('add_identity', path, tmp_path / 'user.pubkey', ''), ('start',)]
     assert session is seen.session and users == [seen.user]
 
@@ -375,7 +406,7 @@ def test_open_card_says_why_the_card_is_not_ready(tmp_path, monkeypatch, caplog,
     fake_session(monkeypatch, refused, present, held)
     path = cli.Path(c[1])
     cfg = cli.load_config(path)
-    cli.open_card(cfg, path, [Identity(cfg)])
+    cli.open_card(cfg, path, [Identity(cfg)], headless())
     assert [m for m in caplog.messages if m.startswith('Keycard:')] == ([logged] if logged else [])
 
 
@@ -526,7 +557,7 @@ def test_open_card_serves_every_identity_from_one_session(tmp_path, monkeypatch)
         monkeypatch.delenv(name, raising=False)
     seen = fake_session(monkeypatch)
     cfg = cli.load_config(cli.Path(c[1]))
-    session, users = cli.open_card(cfg, cli.Path(c[1]), identities(cfg))
+    session, users = cli.open_card(cfg, cli.Path(c[1]), identities(cfg), headless())
     assert seen.calls == [
         ('add_identity', "m/43'/60'/1581'/0'/0", tmp_path / 'user.pubkey', 'default'),
         ('add_identity', "m/44'/1237'/1'/0/0", tmp_path / 'identities/agent/user.pubkey', 'agent'),

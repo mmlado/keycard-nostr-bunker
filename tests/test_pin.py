@@ -5,7 +5,6 @@ import logging
 import os
 import re
 import stat
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -213,22 +212,6 @@ def test_without_a_source_there_is_no_pin(rig):
     with pytest.raises(CardError) as e:
         rig.resolve(environ={ENV: ''})
     assert str(e.value) == NO_PIN and e.value.fix == ''
-
-
-def test_the_default_prompt_does_not_ask_without_a_terminal(rig, monkeypatch):
-    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(isatty=lambda: False))
-    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass', no_prompt)
-    with pytest.raises(CardError, match=re.escape(NO_PIN)):
-        CardPin.resolve('', rig.config, StateDir(rig.path / 'state'), environ={})
-
-
-def test_the_default_prompt_asks_at_a_terminal(rig, monkeypatch):
-    asked = []
-    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setattr('keycard_nostr_bunker.pin.getpass.getpass',
-                        lambda text: asked.append(text) or '555555')
-    card_pin = CardPin.resolve('', rig.config, StateDir(rig.path / 'state'), environ={})
-    assert pin_of(card_pin) == '555555' and asked == ['Keycard PIN: ']
 
 
 # the PIN's form
