@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import USUAL_KINDS, Config, KeycardConfig, SigningConfig, load_config
-from .config import normalize_relay_url
+from .config import normalize_relay_url, refuse_writable_config
 from .pin import six_digits, store_pin, stored_pin_file
-from .state import write_private
+from .state import make_private_dir, write_private
 
 TEMPLATE = 'config.example.toml'
 CA_KEY = re.compile(r'0[23][0-9a-f]{64}')
@@ -35,7 +35,14 @@ def template() -> str:
 
 
 def write_template(path: Path) -> None:
+    _config_dir(path)
     write_private(path, template())
+
+
+def _config_dir(path: Path) -> None:
+    make_private_dir(path.parent)
+    # make_private_dir keeps a directory made meanwhile by someone else, whatever its mode.
+    refuse_writable_config(path)
 
 
 def render(values: dict[str, dict[str, Any]], text: str | None = None) -> str:
@@ -61,6 +68,7 @@ def setup(path: Path, ask: Ask = input, secret: Ask = getpass.getpass,
 
 
 def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
+    refuse_writable_config(path)
     existing = tomllib.loads(path.read_text()) if path.exists() else {}
     current = load_config(path) if path.exists() else Config()
     # The template has no place for a list of tables.
@@ -82,6 +90,7 @@ def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
 
     text = render(values) + ''.join(_identity_table(entry) for entry in identities)
     candidate = path.with_name(path.name + '.new')
+    _config_dir(path)
     write_private(candidate, text)
     try:
         load_config(candidate)

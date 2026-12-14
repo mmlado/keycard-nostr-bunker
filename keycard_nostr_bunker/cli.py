@@ -412,13 +412,17 @@ def init_config(path: Path, terminal: Terminal) -> int:
 
 def first_run(path: Path, terminal: Terminal) -> bool:
     """No config yet: ask in a terminal, otherwise write the template."""
-    # By default the config goes into the state directory.
-    if refuse_if_writable(identities(load_config(path))):
+    try:
+        # By default the config goes into the state directory.
+        if refuse_if_writable(identities(load_config(path))):
+            return False
+        if terminal.interactive:
+            print(f'No config yet at {path}; a few questions first.\n')
+            return init_config(path, terminal) == 0
+        write_template(path)
+    except ValueError as e:
+        log.error('%s: %s', path, e)
         return False
-    if terminal.interactive:
-        print(f'No config yet at {path}; a few questions first.\n')
-        return init_config(path, terminal) == 0
-    write_template(path)
     log.warning('No config found; wrote the default one to %s. Edit it, or run '
                 '`keycard-nostr-bunker init` in a terminal', path)
     return True

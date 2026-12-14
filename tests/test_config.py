@@ -13,6 +13,167 @@ def write(tmp_path, text, mode=0o600):
     return path
 
 
+def writable(directory):
+    return (f'{directory} holds the config but other users can write to it; '
+            f'move the config, or run: chmod go-w {directory}')
+
+
+def writable_link(directory):
+    return (f'{directory} holds a link on the way to the config but other users can write to it; '
+            f'move the config, or run: chmod go-w {directory}')
+
+
+def writable_file(path):
+    return (f'{path} is the config but other users can write to it; '
+            f'move the config, or run: chmod go-w {path}')
+
+
+NOT_TOML = 'urls = ['
+VALID = '[signer]\nkey_file = "/nonexistent/signer.key"\n[relay]\nurls = ["wss://a"]\n'
+
+
+@pytest.mark.parametrize('text', [NOT_TOML, VALID], ids=['not-toml', 'valid'])
+@pytest.mark.parametrize('dir_mode', [0o770, 0o707, 0o1777], ids=oct)
+def test_a_config_in_a_directory_others_can_write_to_is_refused_unread(tmp_path, dir_mode, text):
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    path = write(shared, text)
+    shared.chmod(dir_mode)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == writable(shared)
+
+
+@pytest.mark.parametrize('text', [NOT_TOML, VALID], ids=['not-toml', 'valid'])
+@pytest.mark.parametrize('file_mode', [0o620, 0o602], ids=oct)
+def test_a_config_others_can_write_to_is_refused_unread(tmp_path, file_mode, text):
+    path = write(tmp_path, text, mode=file_mode)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == writable_file(path.resolve())
+
+
+def test_a_linked_config_is_refused_where_others_can_write_to_the_link_or_the_file(tmp_path):
+    mine, also_mine, shared = (tmp_path / name for name in ('mine', 'also_mine', 'shared'))
+    for directory in (mine, also_mine, shared):
+        directory.mkdir(mode=0o700)
+    good, planted = write(also_mine, VALID), write(shared, VALID)
+    shared.chmod(0o770)
+    links = {name: mine / name for name in ('to_good.toml', 'to_planted.toml')}
+    links['to_good.toml'].symlink_to(good)
+    links['to_planted.toml'].symlink_to(planted)
+    (shared / 'link.toml').symlink_to(good)
+    assert load_config(links['to_good.toml']).relay.urls == ['wss://a']
+    for link in (links['to_planted.toml'], shared / 'link.toml'):
+        with pytest.raises(ValueError) as e:
+            load_config(link)
+        assert str(e.value) == writable(shared)
+    good.chmod(0o620)
+    with pytest.raises(ValueError) as e:
+        load_config(links['to_good.toml'])
+    assert str(e.value) == writable_file(good.resolve())
+
+
+@pytest.mark.parametrize('how', ['absolute', 'relative', 'linked-directory'])
+def test_a_link_on_the_way_in_a_directory_others_can_write_to_is_refused(tmp_path, how):
+    mine, also_mine, shared = (tmp_path / name for name in ('mine', 'also_mine', 'shared'))
+    for directory in (mine, also_mine, shared):
+        directory.mkdir(mode=0o700)
+    write(also_mine, VALID)
+    hop = {'absolute': also_mine / 'config.toml', 'relative': Path('../also_mine/config.toml'),
+           'linked-directory': also_mine}[how]
+    (shared / 'hop').symlink_to(hop)
+    path = mine / 'config.toml'
+    path.symlink_to(shared / 'hop' / 'config.toml' if how == 'linked-directory' else shared / 'hop')
+    assert load_config(path).relay.urls == ['wss://a']
+    shared.chmod(0o770)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == writable_link(shared)
+
+
+def test_a_relative_link_into_a_directory_others_can_write_to_is_refused(tmp_path):
+    mine, shared = tmp_path / 'mine', tmp_path / 'shared'
+    for directory in (mine, shared):
+        directory.mkdir(mode=0o700)
+    write(shared, VALID)
+    path = mine / 'config.toml'
+    path.symlink_to('../shared/config.toml')
+    assert load_config(path).relay.urls == ['wss://a']
+    shared.chmod(0o770)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == writable(shared)
+
+
+def test_a_link_loop_is_refused(tmp_path):
+    path = tmp_path / 'config.toml'
+    path.symlink_to(tmp_path / 'other.toml')
+    (tmp_path / 'other.toml').symlink_to(path)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == 'too many symbolic links on the way to the config'
+
+
+def test_a_config_through_a_linked_directory_is_read_and_checked_where_it_ends(tmp_path):
+    real, shared = tmp_path / 'real', tmp_path / 'shared'
+    for directory in (real, shared):
+        directory.mkdir(mode=0o700)
+    good = write(real, VALID)
+    (tmp_path / 'link').symlink_to(real)
+    path = tmp_path / 'link' / 'config.toml'
+    assert load_config(path).relay.urls == ['wss://a']
+    good.chmod(0o620)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == writable_file(good.resolve())
+    good.unlink()
+    good.symlink_to(write(shared, VALID))
+    shared.chmod(0o770)
+    with pytest.raises(ValueError) as e:
+        load_config(path)
+    assert str(e.value) == writable(shared)
+
+
+@pytest.mark.parametrize('blocker', ['missing', 'file'])
+def test_a_link_through_a_component_that_is_no_directory_is_a_missing_config(tmp_path, blocker):
+    if blocker == 'file':
+        (tmp_path / 'gone').write_text('')
+    path = tmp_path / 'config.toml'
+    path.symlink_to(tmp_path / 'gone' / '..' / 'config.toml')
+    assert load_config(path) == load_config(tmp_path / 'none.toml')
+
+
+def test_the_mode_of_a_config_named_through_proc_is_checked(tmp_path):
+    path = write(tmp_path, VALID, mode=0o666)
+    with open(path) as held:
+        path.unlink()
+        with pytest.raises(ValueError) as e:
+            load_config(Path(f'/proc/self/fd/{held.fileno()}'))
+    assert str(e.value) == writable_file(f'{path.resolve()} (deleted)')
+
+
+def test_a_config_in_the_working_directory_is_named_by_its_absolute_path(tmp_path, monkeypatch):
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    write(shared, VALID)
+    shared.chmod(0o1777)
+    monkeypatch.chdir(shared)
+    with pytest.raises(ValueError) as e:
+        load_config(Path('config.toml'))
+    assert str(e.value) == writable(Path.cwd())
+
+
+@pytest.mark.parametrize('dir_mode', [0o700, 0o750, 0o755, 0o711], ids=oct)
+@pytest.mark.parametrize('file_mode', [0o600, 0o644], ids=oct)
+def test_read_and_execute_bits_alone_are_no_reason_to_refuse(tmp_path, dir_mode, file_mode):
+    directory = tmp_path / 'config'
+    directory.mkdir()
+    path = write(directory, VALID, mode=file_mode)
+    directory.chmod(dir_mode)
+    assert load_config(path).relay.urls == ['wss://a']
+
+
 def test_defaults_when_missing(tmp_path):
     cfg = load_config(tmp_path / 'none.toml')
     assert cfg.relay.urls == ['wss://nos.lol', 'wss://relay.primal.net']
