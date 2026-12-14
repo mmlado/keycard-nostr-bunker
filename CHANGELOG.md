@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A PIN that is not six digits, 0 to 9, is refused at start with its source named in the log, and is no longer sent to the card. An empty `pin` credential and Enter at the prompt count as no PIN, and setup no longer accepts digits of other scripts (#22)
 - `pin.rejected` remembers every card that refused the PIN, one line each; before, a second card's refusal or verified PIN forgot the first card, which was then sent the same PIN again (#24)
 - A reply carries text outside ASCII as UTF-8 instead of escapes, so `sign_event` takes two to three times as much of it before the NIP-44 size limit, and `nip44_decrypt` and `nip04_decrypt` return a CJK or emoji plaintext of any size their request can carry; a lone surrogate, which UTF-8 cannot carry, stays escaped. A `sign_event` whose reply would not fit is refused before the card signs (#26)
-- A config path that is a directory, or a config or a file written for it that cannot be read or written, ends the command with one error that names the config and the reason, instead of a traceback; this covers `run`, `url`, `clients`, `service install`, `init` and a first run (#65)
-- The README and the `-c` help name `$XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml`, which is read before `~/.config/keycard-nostr-bunker/config.toml`, and the README says that the state stays in `~/.config/keycard-nostr-bunker` unless `signer.key_file` names another place (#66)
+- A config path that is a directory, or a config whose read fails, ends `run`, `url`, `clients`, `service install`, `init` and a first run with one error that names the config and the reason, instead of a traceback. `init` and a first run do the same when writing the config or a file written for it fails (#65)
+- The README and the `-c` help name `$XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml`, which is used instead of `~/.config/keycard-nostr-bunker/config.toml` when `XDG_CONFIG_HOME` is set and not empty, and the README says that the state stays in `~/.config/keycard-nostr-bunker` unless `signer.key_file` names another place (#66)
 
 ## [0.1.0] - 2026-10-22
 
