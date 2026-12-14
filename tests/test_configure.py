@@ -3,7 +3,9 @@ import tomllib
 from dataclasses import fields
 
 import pytest
+from test_config import NOT_TOML, writable, writable_file
 
+from keycard_nostr_bunker import configure
 from keycard_nostr_bunker.config import USUAL_KINDS, Config, load_config
 from keycard_nostr_bunker.configure import (SetupCancelled, render, setup, template,
                                             write_template)
@@ -144,6 +146,77 @@ def test_a_stored_pin_is_kept_unless_replaced(tmp_path):
     assert (tmp_path / 'pin').read_text() == '111111\n'
     run_setup(path, '', '', '', '', 'n', pins=('222222', '222222'))
     assert (tmp_path / 'pin').read_text() == '222222\n'
+
+
+@pytest.mark.parametrize('dir_mode', [0o770, 0o707, 0o1777], ids=oct)
+def test_setup_asks_nothing_in_a_directory_others_can_write_to(tmp_path, dir_mode):
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    shared.chmod(dir_mode)
+    ask = answers()
+    with pytest.raises(ValueError) as e:
+        setup(shared / 'config.toml', ask, answers(), [].append)
+    assert str(e.value) == writable(shared)
+    assert ask.asked == [] and list(shared.iterdir()) == []
+
+
+def test_setup_asks_nothing_over_a_config_others_can_write_to(tmp_path):
+    path = tmp_path / 'config.toml'
+    path.write_text(NOT_TOML)
+    path.chmod(0o666)
+    ask = answers()
+    with pytest.raises(ValueError) as e:
+        setup(path, ask, answers(), [].append)
+    assert str(e.value) == writable_file(path.resolve())
+    assert ask.asked == [] and list(tmp_path.iterdir()) == [path] and path.read_text() == NOT_TOML
+
+
+def test_setup_writes_nothing_into_a_directory_made_during_the_questions(tmp_path, monkeypatch):
+    path = tmp_path / 'new' / 'config.toml'
+    monkeypatch.setattr(configure, 'write_private', lambda *a: pytest.fail('wrote'))
+    replies = answers('', '', '', '', 'y')
+
+    def ask(question):
+        if not path.parent.exists():
+            path.parent.mkdir()
+            path.parent.chmod(0o777)
+        return replies(question)
+
+    with pytest.raises(ValueError) as e:
+        setup(path, ask, answers('123456', '123456'), [].append)
+    assert str(e.value) == writable(path.parent)
+    assert list(path.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize('write', [
+    lambda path: setup(path, answers('', '', '', '', ''), answers(), [].append),
+    write_template,
+], ids=['setup', 'template'])
+def test_nothing_is_written_into_a_directory_made_just_before_it(tmp_path, monkeypatch, write):
+    path = tmp_path / 'new' / 'config.toml'
+    make_private_dir = configure.make_private_dir
+
+    def raced(directory):
+        if not directory.exists():
+            directory.mkdir()
+            directory.chmod(0o777)
+        make_private_dir(directory)
+
+    monkeypatch.setattr(configure, 'make_private_dir', raced)
+    monkeypatch.setattr(configure, 'write_private', lambda *a: pytest.fail('wrote'))
+    with pytest.raises(ValueError) as e:
+        write(path)
+    assert str(e.value) == writable(path.parent)
+
+
+def test_the_template_is_not_written_into_a_directory_others_can_write_to(tmp_path):
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    shared.chmod(0o770)
+    with pytest.raises(ValueError) as e:
+        write_template(shared / 'config.toml')
+    assert str(e.value) == writable(shared)
+    assert list(shared.iterdir()) == []
 
 
 def test_leaving_writes_nothing(tmp_path):

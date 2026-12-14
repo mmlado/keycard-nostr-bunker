@@ -2,10 +2,12 @@ import logging
 import os
 import stat
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from terminals import Keyboard, Screen, headless
+from test_config import NOT_TOML, writable, writable_file, writable_link
 from test_state import files, refusal, unreadable_state
 
 from keycard_nostr_bunker import cli
@@ -237,8 +239,24 @@ def test_a_first_run_writes_nothing_where_others_can_write(no_config, monkeypatc
     path.parent.mkdir(parents=True)
     path.parent.chmod(dir_mode)
     assert main([], terminal=Terminal(Keyboard(tty=tty), Screen(tty=tty))) == 1
-    assert caplog.messages[-1] == refusal(path.parent)
+    assert caplog.messages == [f'{path}: {writable(path.parent)}']
     assert started == [] and list(path.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize('tty', [False, True])
+def test_a_first_run_writes_nothing_into_an_xdg_directory_others_can_write_to(
+        tmp_path, monkeypatch, caplog, tty):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    monkeypatch.setattr(cli, 'setup', lambda p: pytest.fail('asked'))
+    shared = tmp_path / 'xdg' / 'keycard-nostr-bunker'
+    shared.mkdir(parents=True)
+    shared.chmod(0o770)
+    assert main([], terminal=Terminal(Keyboard(tty=tty), Screen(tty=tty))) == 1
+    assert caplog.messages == [f'{shared / "config.toml"}: {writable(shared)}']
+    assert list(shared.iterdir()) == [] and not (tmp_path / 'home').exists()
 
 
 def test_other_commands_need_a_config(no_config, caplog):
@@ -291,6 +309,100 @@ def test_service_install_with_a_stored_pin_others_read_is_refused(tmp_path, inst
     assert main(['service', 'install', *c]) == 1
     assert caplog.messages[-1] == f'{stored} is readable by other users; run: chmod 600 {stored}'
     assert installs == []
+
+
+@pytest.mark.parametrize('argv', [['run'], ['url'], ['clients', 'list'], ['clients', 'pending'],
+                                  ['clients', 'approve', PUBKEY], ['clients', 'revoke', PUBKEY],
+                                  ['service', 'install']])
+def test_commands_refuse_a_config_in_a_directory_others_can_write_to(tmp_path, monkeypatch,
+                                                                     caplog, installs, argv):
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    mine, shared = tmp_path / 'mine', tmp_path / 'shared'
+    mine.mkdir(mode=0o700)
+    shared.mkdir()
+    path = shared / 'config.toml'
+    path.write_text(f'[signer]\nkey_file = "{mine}/signer.key"\n[relay]\nurls = ["wss://r"]\n'
+                    '[keycard]\npin = "123456"\n')
+    path.chmod(0o600)
+    shared.chmod(0o770)
+    assert main([*argv, '-c', str(path)]) == 1
+    assert caplog.records[-1].levelname == 'ERROR'
+    assert caplog.messages[-1] == f'{path}: {writable(shared)}'
+    assert installs == [] and list(mine.iterdir()) == []
+
+
+def test_run_refuses_a_config_in_a_working_directory_others_can_write_to(tmp_path, monkeypatch,
+                                                                         caplog):
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    (shared / 'config.toml').write_text('[relay]\nurls = ["wss://r"]\n')
+    (shared / 'config.toml').chmod(0o600)
+    shared.chmod(0o1777)
+    monkeypatch.chdir(shared)
+    assert main(['run']) == 1
+    assert caplog.messages[-1] == f'config.toml: {writable(Path.cwd())}'
+
+
+@pytest.mark.parametrize('text', ['not-toml', 'valid'])
+@pytest.mark.parametrize('dir_mode,file_mode', [(0o770, 0o600), (0o707, 0o600), (0o1777, 0o600),
+                                                (0o700, 0o620), (0o700, 0o602)],
+                         ids=['dir-0770', 'dir-0707', 'dir-1777', 'file-0620', 'file-0602'])
+def test_run_refuses_a_config_others_can_write_to_unread(tmp_path, monkeypatch, caplog,
+                                                         dir_mode, file_mode, text):
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    mine, shared = tmp_path / 'mine', tmp_path / 'shared'
+    mine.mkdir(mode=0o700)
+    shared.mkdir()
+    path = shared / 'config.toml'
+    valid = f'[signer]\nkey_file = "{mine}/signer.key"\n'
+    path.write_text(NOT_TOML if text == 'not-toml' else valid)
+    path.chmod(file_mode)
+    shared.chmod(dir_mode)
+    assert main(['run', '-c', str(path)]) == 1
+    error = writable(shared) if dir_mode & 0o022 else writable_file(path.resolve())
+    assert caplog.messages[-1] == f'{path}: {error}'
+
+
+def test_run_refuses_a_linked_config_where_others_can_write_on_the_way(tmp_path, monkeypatch,
+                                                                       caplog):
+    started = []
+    monkeypatch.setattr(cli, 'run_bunker', lambda cfg, *a: started.append(cfg) or 0)
+    mine, also_mine, shared = (tmp_path / name for name in ('mine', 'also_mine', 'shared'))
+    for directory in (mine, also_mine, shared):
+        directory.mkdir(mode=0o700)
+        (directory / 'config.toml').write_text(f'[signer]\nkey_file = "{mine}/signer.key"\n')
+        (directory / 'config.toml').chmod(0o600)
+    (mine / 'to_shared.toml').symlink_to(shared / 'config.toml')
+    (mine / 'to_mine.toml').symlink_to(also_mine / 'config.toml')
+    (shared / 'to_mine.toml').symlink_to(also_mine / 'config.toml')
+    (mine / 'through_shared.toml').symlink_to(shared / 'to_mine.toml')
+    shared.chmod(0o770)
+    for link in (mine / 'to_shared.toml', shared / 'to_mine.toml'):
+        assert main(['run', '-c', str(link)]) == 1
+        assert caplog.messages[-1] == f'{link}: {writable(shared)}'
+    link = mine / 'through_shared.toml'
+    assert main(['run', '-c', str(link)]) == 1
+    assert caplog.messages[-1] == f'{link}: {writable_link(shared)}'
+    assert started == []
+    assert main(['run', '-c', str(mine / 'to_mine.toml')]) == 0 and len(started) == 1
+
+
+@pytest.mark.parametrize('dir_mode,file_mode', [(0o770, None), (0o770, 0o600), (0o700, 0o666)],
+                         ids=['dir-0770', 'dir-0770-existing', 'file-0666'])
+def test_init_refuses_a_config_others_can_change(tmp_path, caplog, dir_mode, file_mode):
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    path = shared / 'config.toml'
+    if file_mode:
+        path.write_text('[relay]\nurls = ["wss://planted"]\n')
+        path.chmod(file_mode)
+    shared.chmod(dir_mode)
+    assert main(['init', '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    error = writable(shared) if dir_mode & 0o022 else writable_file(path.resolve())
+    assert caplog.messages[-1] == f'{path}: {error}'
+    assert sorted(shared.iterdir()) == ([path] if file_mode else [])
 
 
 def test_service_install_with_a_pin_in_the_config(tmp_path, installs):

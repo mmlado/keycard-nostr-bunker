@@ -252,9 +252,53 @@ def _is_hex(value: str) -> bool:
         return False
 
 
+def refuse_writable_config(path: Path) -> None:
+    """Raise ValueError if other users can write to the config or a directory on the way to it."""
+    directories, target = _way_to(path)
+    for directory, holds in directories.items():
+        if directory.is_dir() and os.stat(directory).st_mode & 0o022:
+            raise ValueError(f'{directory} holds {holds} but other users can write to it; '
+                             f'move the config, or run: chmod go-w {directory}')
+    if path.exists() and os.stat(path).st_mode & 0o022:
+        raise ValueError(f'{target} is the config but other users can write to it; '
+                         f'move the config, or run: chmod go-w {target}')
+
+
+# The kernel gives up after as many links.
+MAX_LINKS = 40
+
+
+def _way_to(path: Path) -> tuple[dict[Path, str], Path]:
+    """Each directory that holds the config or a link followed to it, and the file it ends at."""
+    path = path.absolute()
+    directories = {path.parent: 'the config'}
+    current, pending, links = Path(path.anchor), list(path.parts[1:]), 0
+    while pending:
+        step = current / pending.pop(0)
+        if step.name == '..':
+            current = current.parent
+        elif step.is_symlink():
+            links += 1
+            if links > MAX_LINKS:
+                raise ValueError('too many symbolic links on the way to the config')
+            directories.setdefault(current, 'a link on the way to the config')
+            link = Path(os.readlink(step))
+            pending[:0] = link.parts[1:] if link.is_absolute() else link.parts
+            current = Path(link.anchor) if link.is_absolute() else current
+        elif step.is_dir():
+            current = step
+        else:
+            # The kernel stops at a missing or non-directory component.
+            current = step.joinpath(*pending)
+            break
+    directories.setdefault(current.parent, 'the config')
+    return directories, current
+
+
 def load_config(path: str | Path) -> Config:
     cfg = Config()
     path = Path(path)
+    refuse_writable_config(path)
     data: dict[str, Any] = {}
     if path.exists():
         data = tomllib.loads(path.read_text())

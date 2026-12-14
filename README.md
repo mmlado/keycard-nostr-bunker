@@ -110,7 +110,7 @@ Check the backup once, right after setup: the public key it prints must be the `
 
 The first `keycard-nostr-bunker` run writes the config to `~/.config/keycard-nostr-bunker/config.toml`. In a terminal it asks a few questions first: the relays, what the card may sign, which certificate your card carries, whether to ask before admitting a client, and whether to store the PIN for running as a service. Enter keeps the suggested answer. Without a terminal it writes the defaults and says where. `keycard-nostr-bunker init` asks again later; it starts from the current values, keeps every setting it does not ask about, and backs up the old file first.
 
-The file is commented, and the rest is set by editing it. The loader is strict: an unknown key or a value of the wrong type is an error, and a config that holds a PIN or secret must be mode 0600.
+The file is commented, and the rest is set by editing it. The loader is strict: an unknown key or a value of the wrong type is an error, and a config that holds a PIN or secret must be mode 0600. Every command that reads the config refuses it, before reading it, if other users can write to the file, to the directory it is in, or to the directory of any symbolic link followed on the way to it. `init` and a first run check the same before they ask or write anything.
 
 | Section | Key | Meaning |
 |---|---|---|
