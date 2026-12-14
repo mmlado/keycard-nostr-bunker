@@ -1,6 +1,8 @@
 import os
 import re
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -295,13 +297,27 @@ def _way_to(path: Path) -> tuple[dict[Path, str], Path]:
     return directories, current
 
 
+@contextmanager
+def config_io(path: Path) -> Iterator[None]:
+    """Raise an OSError on the config, or on a file written for it, as a ValueError."""
+    try:
+        yield
+    except OSError as e:
+        # The source of a rename was just written, so a failed rename is about its target.
+        name = e.filename if e.filename2 is None else e.filename2
+        where = '' if name in (None, os.fspath(path)) else f'{name}: '
+        raise ValueError(where + (e.strerror or str(e))) from e
+
+
 def load_config(path: str | Path) -> Config:
     cfg = Config()
     path = Path(path)
     refuse_writable_config(path)
     data: dict[str, Any] = {}
     if path.exists():
-        data = tomllib.loads(path.read_text())
+        with config_io(path):
+            text = path.read_text()
+        data = tomllib.loads(text)
         sections = {f.name for f in fields(cfg)} - {'extra_identities'}
         for name, values in data.items():
             if name == 'identity':

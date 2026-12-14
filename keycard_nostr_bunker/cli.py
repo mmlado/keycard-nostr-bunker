@@ -300,8 +300,10 @@ async def run(cfg: Config, served: list[tuple[Identity, Signer]], terminal: Term
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('-c', '--config', metavar='FILE', default=argparse.SUPPRESS,
-                        help='TOML config file (default: config.toml here, '
-                             'else ~/.config/keycard-nostr-bunker/config.toml)')
+                        help='TOML config file (default: config.toml here, else '
+                             '$XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml, or '
+                             '~/.config/keycard-nostr-bunker/config.toml when XDG_CONFIG_HOME '
+                             'is unset or empty)')
     common.add_argument('-v', '--verbose', action='store_true', default=argparse.SUPPRESS,
                         help='debug logging')
 

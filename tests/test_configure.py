@@ -73,7 +73,7 @@ def test_first_setup_with_every_default(tmp_path):
     assert '# Derivation path of the Nostr key' in path.read_text()
     assert mode(path) == 0o600 and mode(path.parent) == 0o700
     assert not (tmp_path / 'sub' / 'pin').exists()
-    assert told[-1] == f'Wrote {path}'
+    assert told[-1] == f'Wrote {path}' and not any(line.startswith('Old config') for line in told)
 
 
 def test_every_answer_given(tmp_path):
@@ -217,6 +217,13 @@ def test_the_template_is_not_written_into_a_directory_others_can_write_to(tmp_pa
         write_template(shared / 'config.toml')
     assert str(e.value) == writable(shared)
     assert list(shared.iterdir()) == []
+
+
+def test_a_candidate_that_fails_its_check_is_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(configure, 'render', lambda values: '[relay]\nurls = 1\n')
+    with pytest.raises(ValueError):
+        setup(tmp_path / 'config.toml', answers('', '', '', '', ''), answers(), [].append)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_leaving_writes_nothing(tmp_path):

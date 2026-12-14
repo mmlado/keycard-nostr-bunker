@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import USUAL_KINDS, Config, KeycardConfig, SigningConfig, load_config
-from .config import normalize_relay_url, refuse_writable_config
+from .config import config_io, normalize_relay_url, refuse_writable_config
 from .pin import six_digits, store_pin, stored_pin_file
 from .state import make_private_dir, write_private
 
@@ -35,8 +35,10 @@ def template() -> str:
 
 
 def write_template(path: Path) -> None:
-    _config_dir(path)
-    write_private(path, template())
+    text = template()
+    with config_io(path):
+        _config_dir(path)
+        write_private(path, text)
 
 
 def _config_dir(path: Path) -> None:
@@ -69,7 +71,9 @@ def setup(path: Path, ask: Ask = input, secret: Ask = getpass.getpass,
 
 def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
     refuse_writable_config(path)
-    existing = tomllib.loads(path.read_text()) if path.exists() else {}
+    with config_io(path):
+        saved = path.read_text() if path.exists() else ''
+    existing = tomllib.loads(saved)
     current = load_config(path) if path.exists() else Config()
     # The template has no place for a list of tables.
     identities = existing.get('identity', [])
@@ -90,21 +94,25 @@ def _setup(path: Path, ask: Ask, secret: Ask, say: Say) -> None:
 
     text = render(values) + ''.join(_identity_table(entry) for entry in identities)
     candidate = path.with_name(path.name + '.new')
-    _config_dir(path)
-    write_private(candidate, text)
-    try:
-        load_config(candidate)
-    except ValueError:
-        candidate.unlink()
-        raise
-    if path.exists():
-        backup = path.with_name(f'{path.name}.{time.strftime("%Y%m%d-%H%M%S")}.bak')
-        write_private(backup, path.read_text())
+    backup = None
+    with config_io(path):
+        _config_dir(path)
+        write_private(candidate, text)
+        try:
+            load_config(candidate)
+        except ValueError:
+            candidate.unlink()
+            raise
+        if path.exists():
+            backup = path.with_name(f'{path.name}.{time.strftime("%Y%m%d-%H%M%S")}.bak')
+            write_private(backup, path.read_text())
+        os.replace(candidate, path)
+    if backup:
         say(f'Old config kept as {backup}')
-    os.replace(candidate, path)
     say(f'Wrote {path}')
     if pin:
-        stored = store_pin(path, pin)
+        with config_io(path):
+            stored = store_pin(path, pin)
         say(f'Wrote the PIN to {stored}, for `keycard-nostr-bunker service install`')
 
 
