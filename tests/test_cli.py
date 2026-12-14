@@ -1,3 +1,4 @@
+import errno
 import logging
 import os
 import stat
@@ -8,9 +9,10 @@ from types import SimpleNamespace
 import pytest
 from terminals import Keyboard, Screen, headless
 from test_config import NOT_TOML, writable, writable_file, writable_link
+from test_configure import answers
 from test_state import files, refusal, unreadable_state
 
-from keycard_nostr_bunker import cli
+from keycard_nostr_bunker import cli, configure
 from keycard_nostr_bunker.admission import Admission, AdmissionError, defer
 from keycard_nostr_bunker.cli import build_parser, main
 from keycard_nostr_bunker.configure import SetupCancelled
@@ -403,6 +405,226 @@ def test_init_refuses_a_config_others_can_change(tmp_path, caplog, dir_mode, fil
     error = writable(shared) if dir_mode & 0o022 else writable_file(path.resolve())
     assert caplog.messages[-1] == f'{path}: {error}'
     assert sorted(shared.iterdir()) == ([path] if file_mode else [])
+
+
+root_ignores_modes = pytest.mark.skipif(os.geteuid() == 0, reason='root reads and writes any mode')
+
+
+def answered(monkeypatch, *replies, pins=()):
+    """init and a first run in a terminal get these answers."""
+    real = cli.setup
+    monkeypatch.setattr(cli, 'setup',
+                        lambda p: real(p, answers(*replies), answers(*pins), [].append))
+
+
+@pytest.mark.parametrize('argv', [['run'], ['url'], ['clients', 'list'], ['clients', 'pending'],
+                                  ['clients', 'approve', PUBKEY], ['clients', 'revoke', PUBKEY],
+                                  ['service', 'install'], ['init']])
+def test_commands_report_a_config_that_is_a_directory(tmp_path, monkeypatch, caplog, installs,
+                                                      argv):
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    path = tmp_path / 'config.toml'
+    path.mkdir(mode=0o700)
+    assert main([*argv, '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: Is a directory')]
+    assert installs == [] and list(path.iterdir()) == []
+
+
+def test_run_reports_a_config_in_the_working_directory_that_is_a_directory(
+        tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'config.toml').mkdir(mode=0o700)
+    assert main(['run']) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', 'config.toml: Is a directory')]
+
+
+@root_ignores_modes
+@pytest.mark.parametrize('command', ['run', 'init'])
+def test_a_config_that_cannot_be_read_is_reported(tmp_path, monkeypatch, caplog, command):
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    path = tmp_path / 'config.toml'
+    path.write_text('[relay]\nurls = ["wss://r"]\n')
+    path.chmod(0o200)
+    assert main([command, '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: Permission denied')]
+
+
+@pytest.mark.parametrize('where', [pytest.param('0500', marks=root_ignores_modes), 'below-a-file'])
+@pytest.mark.parametrize('command', ['init', 'run'])
+def test_init_and_a_first_run_report_a_config_they_cannot_write(tmp_path, monkeypatch, caplog,
+                                                                where, command):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    answered(monkeypatch, '', '', '', '', '')
+    if where == '0500':
+        locked = tmp_path / 'locked'
+        locked.mkdir(mode=0o500)
+        path = locked / 'config.toml'
+        reason = f'{locked / "config.toml.new.tmp"}: Permission denied'
+    else:
+        (tmp_path / 'file').write_text('')
+        path = tmp_path / 'file' / 'sub' / 'config.toml'
+        reason = f'{tmp_path / "file"}: File exists'
+    before = sorted(tmp_path.rglob('*'))
+    assert main([command, '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: {reason}')]
+    assert sorted(tmp_path.rglob('*')) == before
+    assert all(f.read_text() == '' for f in before if f.is_file())
+
+
+@root_ignores_modes
+def test_a_first_run_without_a_terminal_reports_a_config_directory_it_cannot_write(
+        tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    locked = tmp_path / 'xdg' / 'keycard-nostr-bunker'
+    locked.mkdir(parents=True)
+    locked.chmod(0o500)
+    assert main([], terminal=Terminal(Keyboard(tty=False), Screen(tty=False))) == 1
+    path = locked / 'config.toml'
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: {path}.tmp: Permission denied')]
+    assert list(locked.iterdir()) == []
+
+
+@root_ignores_modes
+def test_a_first_run_without_a_terminal_reports_a_config_directory_it_cannot_make(
+        tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    (tmp_path / 'xdg').mkdir(mode=0o500)
+    assert main([], terminal=Terminal(Keyboard(tty=False), Screen(tty=False))) == 1
+    path = tmp_path / 'xdg' / 'keycard-nostr-bunker' / 'config.toml'
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: {path.parent}: Permission denied')]
+    assert list((tmp_path / 'xdg').iterdir()) == []
+
+
+@pytest.mark.parametrize('command', ['init', 'run'])
+def test_a_full_disk_is_reported_as_the_config(tmp_path, monkeypatch, caplog, command):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    answered(monkeypatch, '', '', '', '', '')
+
+    def full(path, text):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(configure, 'write_private', full)
+    path = tmp_path / 'config.toml'
+    assert main([command, '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: No space left on device')]
+
+
+def test_init_names_a_stored_pin_that_is_a_directory(tmp_path, monkeypatch, caplog):
+    answered(monkeypatch, '', '', '', '', 'n', pins=('123456', '123456'))
+    path = tmp_path / 'config.toml'
+    (tmp_path / 'pin').mkdir()
+    assert main(['init', '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: {tmp_path / "pin"}: Is a directory')]
+
+
+def test_a_backup_that_fails_keeps_the_old_config(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(configure.time, 'strftime', lambda fmt, *a: 'T')
+    answered(monkeypatch, '', '', '', '', '')
+    path = tmp_path / 'config.toml'
+    old = '[relay]\nurls = ["wss://old.example"]\n'
+    path.write_text(old)
+    path.chmod(0o600)
+    (tmp_path / 'config.toml.T.bak.tmp').mkdir()
+    assert main(['init', '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: {tmp_path / "config.toml.T.bak.tmp"}: Is a directory')]
+    assert path.read_text() == old
+
+
+def test_init_reports_a_pin_it_cannot_store(tmp_path, monkeypatch, caplog):
+    answered(monkeypatch, '', '', '', '', 'y', pins=('123456', '123456'))
+    path = tmp_path / 'config.toml'
+    (tmp_path / 'pin.tmp').mkdir()
+    assert main(['init', '-c', str(path)], terminal=Terminal(Keyboard(), Screen())) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'{path}: {tmp_path / "pin.tmp"}: Is a directory')]
+    assert not (tmp_path / 'pin').exists()
+
+
+def test_a_state_directory_that_cannot_be_made_is_not_reported_as_the_config(tmp_path, caplog):
+    (tmp_path / 'file').write_text('')
+    path = tmp_path / 'config.toml'
+    path.write_text(f'[signer]\nkey_file = "{tmp_path}/file/state/signer.key"\n'
+                    '[relay]\nurls = ["ws://127.0.0.1:9"]\n')
+    path.chmod(0o600)
+    with pytest.raises(FileExistsError):
+        main(['run', '--no-card', '-c', str(path)])
+    assert not any(r.levelname == 'ERROR' and str(path) in r.getMessage()
+                   for r in caplog.records)
+
+
+@pytest.mark.parametrize('command', ['init', 'run'])
+def test_an_error_from_the_terminal_keeps_its_traceback(tmp_path, monkeypatch, command):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+
+    def broken(question):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    real = cli.setup
+    monkeypatch.setattr(cli, 'setup', lambda p: real(p, broken, broken, [].append))
+    with pytest.raises(OSError):
+        main([command, '-c', str(tmp_path / 'config.toml')],
+             terminal=Terminal(Keyboard(), Screen()))
+
+
+def test_a_missing_template_is_not_reported_as_the_config(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: pytest.fail('started'))
+    monkeypatch.setattr(configure, 'TEMPLATE', 'missing.toml')
+    with pytest.raises(FileNotFoundError):
+        main([], terminal=Terminal(Keyboard(tty=False), Screen(tty=False)))
+    assert not any(r.levelname == 'ERROR' for r in caplog.records)
+
+
+def test_an_empty_xdg_config_home_means_the_home_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', '')
+    monkeypatch.setattr(cli, 'run_bunker', lambda *a: 0)
+    assert main([], terminal=Terminal(Keyboard(tty=False), Screen(tty=False))) == 0
+    assert (tmp_path / 'home' / '.config' / 'keycard-nostr-bunker' / 'config.toml').is_file()
+    assert list(tmp_path.glob('keycard-nostr-bunker')) == []
+
+
+def test_an_unexpected_error_reading_the_config_keeps_its_traceback(tmp_path, monkeypatch):
+    def broken(path):
+        raise RuntimeError('broken')
+
+    monkeypatch.setattr(cli, 'load_config', broken)
+    with pytest.raises(RuntimeError):
+        main(config(tmp_path))
+
+
+@pytest.mark.parametrize('command', [['run'], ['clients', 'list']])
+def test_the_config_help_names_the_xdg_and_the_home_path(command, capsys, monkeypatch):
+    # argparse wraps at COLUMNS and breaks lines at the hyphens in the path.
+    monkeypatch.setenv('COLUMNS', '1000')
+    with pytest.raises(SystemExit):
+        main([*command, '--help'])
+    text = ' '.join(capsys.readouterr().out.split())
+    assert ('else $XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml, or '
+            '~/.config/keycard-nostr-bunker/config.toml when XDG_CONFIG_HOME is unset or empty'
+            in text)
 
 
 def test_service_install_with_a_pin_in_the_config(tmp_path, installs):

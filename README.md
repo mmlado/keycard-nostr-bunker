@@ -108,7 +108,7 @@ Check the backup once, right after setup: the public key it prints must be the `
 
 ## Configuration
 
-The first `keycard-nostr-bunker` run writes the config to `~/.config/keycard-nostr-bunker/config.toml`. In a terminal it asks a few questions first: the relays, what the card may sign, which certificate your card carries, whether to ask before admitting a client, and whether to store the PIN for running as a service. Enter keeps the suggested answer. Without a terminal it writes the defaults and says where. `keycard-nostr-bunker init` asks again later; it starts from the current values, keeps every setting it does not ask about, and backs up the old file first.
+The first `keycard-nostr-bunker` run writes the config to `$XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml`, or to `~/.config/keycard-nostr-bunker/config.toml` when `XDG_CONFIG_HOME` is unset or empty. With `XDG_CONFIG_HOME` set, the state still goes to `~/.config/keycard-nostr-bunker` unless `signer.key_file` names another place. In a terminal the first run asks a few questions first: the relays, what the card may sign, which certificate your card carries, whether to ask before admitting a client, and whether to store the PIN for running as a service. Enter keeps the suggested answer. Without a terminal it writes the defaults and says where. `keycard-nostr-bunker init` asks again later; it starts from the current values, keeps every setting it does not ask about, and backs up the old file first.
 
 The file is commented, and the rest is set by editing it. The loader is strict: an unknown key or a value of the wrong type is an error, and a config that holds a PIN or secret must be mode 0600. Every command that reads the config refuses it, before reading it, if other users can write to the file, to the directory it is in, or to the directory of any symbolic link followed on the way to it. `init` and a first run check the same before they ask or write anything.
 
@@ -179,7 +179,7 @@ Nobody reading a relay can tell that the identities share a bunker from their bu
 keycard-nostr-bunker
 ```
 
-That reads `config.toml` from the current directory, or `~/.config/keycard-nostr-bunker/config.toml` if there is none. `-c FILE` picks another; it goes before or after the subcommand.
+That reads `config.toml` from the current directory if there is one, else `$XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml`, or `~/.config/keycard-nostr-bunker/config.toml` when `XDG_CONFIG_HOME` is unset or empty. `-c FILE` picks another; it goes before or after the subcommand.
 
 ```
 11:02:04 [INFO] Config: /home/me/.config/keycard-nostr-bunker/config.toml
@@ -244,13 +244,13 @@ The PIN comes from the first of: `keycard.pin` in the config, the `KEYCARD_NOSTR
 ### As a service
 
 ```sh
-keycard-nostr-bunker service install -c ~/.config/keycard-nostr-bunker/config.toml
+keycard-nostr-bunker service install -c "${XDG_CONFIG_HOME:-$HOME/.config}/keycard-nostr-bunker/config.toml"
 ```
 
 This writes a systemd user unit for that config, pointing at the `keycard-nostr-bunker` command you ran, then enables and starts it. A service cannot prompt for the PIN, so the install refuses unless `keycard.pin` is set or a file named `pin` sits next to the config; that file is passed to the service as a systemd credential and the PIN stays out of the config. `keycard-nostr-bunker init` writes it if you answer yes to storing the PIN, or create it with:
 
 ```sh
-(umask 077 && echo 123456 > ~/.config/keycard-nostr-bunker/pin)
+(umask 077 && echo 123456 > "${XDG_CONFIG_HOME:-$HOME/.config}/keycard-nostr-bunker/pin")
 ```
 
 Useful afterwards:
