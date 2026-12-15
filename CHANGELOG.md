@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- keycard 0.8.0 or later is required. The bunker connects to a reader by its name instead of its place in the list of readers
+
 ### Fixed
 
 - The README says which key paths the card exports the private key from, names only the clients the bunker was tried with, and says the config and state directory checks look at group and others bits, not at the owner or the directories further up

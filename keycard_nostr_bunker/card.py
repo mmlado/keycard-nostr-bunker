@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Callable, TypeVar, cast
+from typing import Callable, TypeVar
 
 from keycard import KeyCard, constants
 from keycard.constants import DerivationOption, SigningAlgorithm
@@ -64,8 +64,9 @@ class CardNotPresent(CardError, SignerUnavailable):
     pass
 
 
-def _new_card(ca_public_keys: list[bytes]) -> KeyCard:
-    return KeyCard(transport=Transport(exclusive=True), ca_public_keys=ca_public_keys)
+def _new_card(ca_public_keys: list[bytes], reader: str) -> KeyCard:
+    return KeyCard(transport=Transport(exclusive=True, reader=reader),
+                   ca_public_keys=ca_public_keys)
 
 
 def list_readers() -> list[str]:
@@ -144,7 +145,7 @@ class CardIdentity:
 
 class CardSession:
     def __init__(self, cfg: KeycardConfig, pin: CardPin,
-                 card_factory: Callable[[list[bytes]], KeyCard] = _new_card,
+                 card_factory: Callable[[list[bytes], str], KeyCard] = _new_card,
                  readers_fn: Callable[[], list[str]] = list_readers,
                  presence_factory: Callable[[], Presence] | None = PcscPresence):
         self._cfg = cfg
@@ -334,12 +335,10 @@ class CardSession:
             raise ValueError(f'no identity at {key_path}')
 
     def _open(self, reader: str) -> None:
-        readers = self._readers_fn()
-        if reader not in readers:
+        if reader not in self._readers_fn():
             raise CardError(f'reader {reader} not found')
-        card = self._card_factory(self._trusted_cas())
-        # keycard 0.7.0's CardTransport.connect takes no index; _new_card builds a Transport.
-        cast(Transport, card.transport).connect(readers.index(reader))
+        card = self._card_factory(self._trusted_cas(), reader)
+        card.transport.connect()
         try:
             self._open_session(card, reader)
         except BaseException:

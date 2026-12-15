@@ -30,29 +30,30 @@ READER = 'Fake Reader 00 00'
 
 
 class FakeTransport:
-    def __init__(self, card):
+    def __init__(self, card, reader):
         self.card = card
+        self.reader = reader
         self.connected = None
 
-    def connect(self, index=0):
+    def connect(self):
         if self.card.empty:
             raise NoCardException('no card', hresult=0)
         if self.card.held:
             raise CardInUseError('Another program holds the card')
-        self.connected = index
+        self.connected = self.reader
 
     def disconnect(self):
         self.connected = None
 
 
 class FakeCard:
-    def __init__(self, version, cas, pin='123456', key_loaded=True, empty=False,
+    def __init__(self, version, cas, reader, pin='123456', key_loaded=True, empty=False,
                  key_uid=KEY_UID, pin_retries=3, blocked=False, raises=None, fail_next=None,
                  held=False, keys=None):
         self.cas = cas
         self.empty = empty
         self.held = held
-        self.transport = FakeTransport(self)
+        self.transport = FakeTransport(self, reader)
         self.version = version
         self.pin = pin
         self.key_loaded = key_loaded
@@ -169,8 +170,8 @@ def rig(tmp_path, monkeypatch):
         # No PIN in the session's config, so only the CardPin can supply it.
         cfg = KeycardConfig(**cfg_kwargs)
 
-        def factory(cas):
-            cards.append(FakeCard(version, cas, **state['card_kwargs']))
+        def factory(cas, reader):
+            cards.append(FakeCard(version, cas, reader, **state['card_kwargs']))
             return cards[-1]
 
         card_pin = CardPin.resolve(pin, config_file, StateDir(tmp_path), environ={},
@@ -208,7 +209,7 @@ def test_signs_and_ecdh_on_card(rig):
     peer = (11).to_bytes(32, 'big')
     assert user.ecdh(schnorr.pubkey(peer)) == schnorr.ecdh_x(peer, user.pubkey)
     assert [c[0] for c in rig.cards[0].calls] == ['verify_pin', 'export_key', 'sign', 'ecdh']
-    assert rig.cards[0].transport.connected == 0
+    assert rig.cards[0].transport.connected == READER
 
 
 def test_ecdh_cached_per_session(rig):
@@ -482,7 +483,7 @@ def test_session_reopened_after_a_transmit_error(rig):
     digest = bytes(range(32))
     assert schnorr.verify(user.pubkey, digest, user.sign(digest))
     assert len(rig.cards) == 2 and session.present
-    assert rig.cards[0].transport.connected is None and rig.cards[1].transport.connected == 0
+    assert rig.cards[0].transport.connected is None and rig.cards[1].transport.connected == READER
     rig.cards[1].fail_next = APDUError(0x6982)
     assert schnorr.verify(user.pubkey, digest, user.sign(digest))
     assert len(rig.cards) == 3
@@ -521,8 +522,16 @@ def test_second_card_ignored_while_one_is_attached(rig):
 def test_reader_filter(rig):
     rig.state['readers'] = [READER, 'Other Reader 01 00']
     session, _ = rig.make(reader='Other')
-    assert session.present and rig.cards[0].transport.connected == 1
+    assert session.present and rig.cards[0].transport.connected == 'Other Reader 01 00'
     assert len(rig.cards) == 1
+
+
+def test_a_reader_pcsc_no_longer_lists_is_not_opened(rig):
+    rig.state['readers'] = []
+    session, _ = rig.make()
+    rig.presences[-1].feed({READER})
+    assert not session.present and session.refused == f'reader {READER} not found'
+    assert rig.cards == []
 
 
 def test_wrong_pin_tried_once_and_remembered_across_a_reinsertion(rig, caplog):
@@ -874,9 +883,10 @@ def test_an_untrusted_card_is_refused_with_its_own_message(rig, caplog, reopen):
     assert not (rig.path / 'pin.rejected').exists()
 
 
-def test_new_card_connects_exclusively():
-    card = card_module._new_card([constants.OFFICIAL_CA_PUBLIC_KEY])
+def test_new_card_connects_exclusively_to_its_reader():
+    card = card_module._new_card([constants.OFFICIAL_CA_PUBLIC_KEY], READER)
     assert card.transport.exclusive is True and card.transport.connection is None
+    assert card.transport.reader == READER
 
 
 IN_USE = 'Keycard in use by another program'
@@ -1012,16 +1022,16 @@ def test_a_held_card_waits_while_another_card_is_open(rig, caplog, monkeypatch):
     held = {other}
     connect = FakeTransport.connect
 
-    def held_connect(transport, index=0):
-        if rig.state['readers'][index] in held:
+    def held_connect(transport):
+        if transport.reader in held:
             raise CardInUseError('Another program holds the card')
-        connect(transport, index)
+        connect(transport)
 
     monkeypatch.setattr(FakeTransport, 'connect', held_connect)
     session, user = rig.make()
     pcscd = rig.presences[-1]
     pcscd.feed({other, READER})
-    assert session.present and rig.cards[-1].transport.connected == 1
+    assert session.present and rig.cards[-1].transport.connected == READER
     assert not session.held_elsewhere
     time.sleep(0.1)
     assert caplog.text.count('already using') == 1
@@ -1029,7 +1039,7 @@ def test_a_held_card_waits_while_another_card_is_open(rig, caplog, monkeypatch):
     assert not session.present and refusal_of_a_request(user) == IN_USE
     held.clear()
     wait_for(lambda: session.present)
-    assert rig.cards[-1].transport.connected == 0
+    assert rig.cards[-1].transport.connected == other
 
 
 def test_trusted_cas(rig):
