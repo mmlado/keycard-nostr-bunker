@@ -97,6 +97,7 @@ class CardIdentity:
         self._label = label
         self._pubkey: bytes | None = None
         self._key_uid: bytes | None = None
+        self._written = False
         self._load()
 
     @property
@@ -124,10 +125,11 @@ class CardIdentity:
                             f'{changed}, delete {self.pubkey_file}')
 
     def remember(self, pubkey: bytes, key_uid: bytes) -> None:
-        if self._pubkey is None or self._key_uid is None:
-            # A pubkey kept before its file is written would never be written.
-            write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
+        if not self._written:
+            # Kept before the write, so another card stays refused while the write fails.
             self._pubkey, self._key_uid = pubkey, key_uid
+            write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
+            self._written = True
 
     def _load(self) -> None:
         if not self.pubkey_file.exists():
@@ -137,6 +139,7 @@ class CardIdentity:
             self._pubkey = bytes.fromhex(lines[0])
         if len(lines) > 1:
             self._key_uid = bytes.fromhex(lines[1])
+            self._written = True
 
 
 class CardSession:

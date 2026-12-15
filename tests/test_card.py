@@ -676,8 +676,7 @@ def test_a_pubkey_file_that_cannot_be_written_is_written_at_the_next_insertion(r
     session, user = rig.make()
     assert not session.present and session.refused == UNEXPECTED
     assert logged_with_traceback(caplog, str(blocked))
-    with pytest.raises(CardNotPresent):
-        user.pubkey
+    assert not (rig.path / 'user.pubkey').exists() and user.pubkey == schnorr.pubkey(SECKEY)
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     pcscd.feed(set())
@@ -690,10 +689,9 @@ def test_a_pubkey_file_that_cannot_be_written_is_written_at_the_next_insertion(r
 def test_a_second_pubkey_file_that_cannot_be_written_is_written_at_the_next_insertion(rig):
     blocked = rig.agent_file.with_name('user.pubkey.tmp')
     blocked.mkdir()
-    session, _, agent = two_identities(rig)
+    session, _, _ = two_identities(rig)
     assert not session.present and session.refused == UNEXPECTED
-    with pytest.raises(CardNotPresent):
-        agent.pubkey
+    assert not rig.agent_file.exists()
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     pcscd.feed(set())
@@ -704,21 +702,54 @@ def test_a_second_pubkey_file_that_cannot_be_written_is_written_at_the_next_inse
     assert rig.agent_file.read_text() == pubkey_file_text(schnorr.pubkey(SECKEY2))
 
 
-def test_after_a_failed_write_another_card_is_refused_by_the_files_written(rig):
-    rig.agent_file.with_name('user.pubkey.tmp').mkdir()
-    session, _, _ = two_identities(rig)
+@pytest.mark.parametrize('failing', ['only', 'first', 'second'])
+def test_after_a_failed_write_another_card_is_refused_before_the_pin(rig, failing):
+    user_file = rig.path / 'user.pubkey'
+    failed_file = rig.agent_file if failing == 'second' else user_file
+    blocked = failed_file.with_name('user.pubkey.tmp')
+    blocked.mkdir()
+    if failing == 'only':
+        session, _ = rig.make()
+        keys = {user_file: SECKEY}
+    else:
+        session, _, _ = two_identities(rig)
+        keys = {user_file: SECKEY, rig.agent_file: SECKEY2}
     assert not session.present and session.refused == UNEXPECTED
+    card = dict(rig.state['card_kwargs'])
     pcscd = rig.presences[-1]
     pcscd.feed({READER})
     pcscd.feed(set())
+    blocked.rmdir()
     rig.state['card_kwargs'] = {'key_uid': b'\x02' * 32,
                                 'keys': {PATH: (9).to_bytes(32, 'big'),
                                          PATH2: (11).to_bytes(32, 'big')}}
     pcscd.feed({READER})
     assert not session.present and 'key UID' in session.refused
-    assert verify_calls(rig.cards[-1]) == []
-    assert (rig.path / 'user.pubkey').read_text() == pubkey_file_text(schnorr.pubkey(SECKEY))
-    assert not rig.agent_file.exists()
+    assert verify_calls(rig.cards[-1]) == [] and not failed_file.exists()
+    pcscd.feed(set())
+    rig.state['card_kwargs'] = card
+    pcscd.feed({READER})
+    assert session.present
+    assert ({f: f.read_text() for f in keys}
+            == {f: pubkey_file_text(schnorr.pubkey(k)) for f, k in keys.items()})
+
+
+def test_a_remembered_pubkey_file_is_not_written_again(rig):
+    (rig.path / 'user.pubkey').write_text(pubkey_file_text(schnorr.pubkey(SECKEY)))
+    (rig.path / 'user.pubkey.tmp').mkdir()
+    session, _ = rig.make()
+    assert session.present and session.refused is None
+
+
+def test_a_pubkey_file_written_at_an_open_is_not_written_again(rig):
+    session, _ = rig.make()
+    assert session.present and (rig.path / 'user.pubkey').exists()
+    (rig.path / 'user.pubkey.tmp').mkdir()
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
+    pcscd.feed(set())
+    pcscd.feed({READER})
+    assert session.present and len(rig.cards) == 2
 
 
 def test_an_old_pubkey_file_keeps_its_key_when_the_key_uid_cannot_be_written(rig):
@@ -737,6 +768,22 @@ def test_an_old_pubkey_file_keeps_its_key_when_the_key_uid_cannot_be_written(rig
     pcscd.feed({READER})
     assert not session.present and 'not the known user key' in session.refused
     assert (rig.path / 'user.pubkey').read_text() == old
+
+
+def test_an_old_pubkey_file_refuses_another_card_before_the_pin_while_the_key_uid_is_unwritten(rig):
+    (rig.path / 'user.pubkey').write_text(schnorr.pubkey(SECKEY).hex() + '\n')
+    blocked = rig.path / 'user.pubkey.tmp'
+    blocked.mkdir()
+    session, _ = rig.make()
+    assert not session.present and session.refused == UNEXPECTED
+    pcscd = rig.presences[-1]
+    pcscd.feed({READER})
+    pcscd.feed(set())
+    blocked.rmdir()
+    rig.state['card_kwargs'] = {'key_uid': b'\x02' * 32, 'keys': {PATH: (9).to_bytes(32, 'big')}}
+    pcscd.feed({READER})
+    assert not session.present and 'key UID' in session.refused
+    assert verify_calls(rig.cards[-1]) == []
 
 
 @UNEXPECTED_ERRORS
