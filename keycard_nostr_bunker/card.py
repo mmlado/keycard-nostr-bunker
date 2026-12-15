@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, TypeVar, cast
 
 from keycard import KeyCard, constants
 from keycard.constants import DerivationOption, SigningAlgorithm
@@ -97,6 +97,7 @@ class CardIdentity:
         self._label = label
         self._pubkey: bytes | None = None
         self._key_uid: bytes | None = None
+        self._written = False
         self._load()
 
     @property
@@ -124,9 +125,11 @@ class CardIdentity:
                             f'{changed}, delete {self.pubkey_file}')
 
     def remember(self, pubkey: bytes, key_uid: bytes) -> None:
-        if self._pubkey is None or self._key_uid is None:
+        if not self._written:
+            # Kept before the write, so another card stays refused while the write fails.
             self._pubkey, self._key_uid = pubkey, key_uid
             write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
+            self._written = True
 
     def _load(self) -> None:
         if not self.pubkey_file.exists():
@@ -136,6 +139,7 @@ class CardIdentity:
             self._pubkey = bytes.fromhex(lines[0])
         if len(lines) > 1:
             self._key_uid = bytes.fromhex(lines[1])
+            self._written = True
 
 
 class CardSession:
@@ -334,7 +338,8 @@ class CardSession:
         if reader not in readers:
             raise CardError(f'reader {reader} not found')
         card = self._card_factory(self._trusted_cas())
-        card.transport.connect(readers.index(reader))
+        # keycard 0.7.0's CardTransport.connect takes no index; _new_card builds a Transport.
+        cast(Transport, card.transport).connect(readers.index(reader))
         try:
             self._open_session(card, reader)
         except BaseException:
