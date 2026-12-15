@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, TypeVar, cast
 
 from keycard import KeyCard, constants
 from keycard.constants import DerivationOption, SigningAlgorithm
@@ -338,7 +338,8 @@ class CardSession:
         if reader not in readers:
             raise CardError(f'reader {reader} not found')
         card = self._card_factory(self._trusted_cas())
-        card.transport.connect(readers.index(reader))
+        # keycard 0.7.0's CardTransport.connect takes no index; _new_card builds a Transport.
+        cast(Transport, card.transport).connect(readers.index(reader))
         try:
             self._open_session(card, reader)
         except BaseException:
