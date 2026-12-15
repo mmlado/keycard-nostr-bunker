@@ -88,8 +88,8 @@ def serve(tmp_path, monkeypatch):
         cfg = load_config(path)
         cards: list[FakeCard] = []
 
-        def factory(cas):
-            cards.append(FakeCard((4, 0), cas, keys=keys or {PATH: SECKEY, PATH2: SECKEY2}))
+        def factory(cas, reader):
+            cards.append(FakeCard((4, 0), cas, reader, keys=keys or {PATH: SECKEY, PATH2: SECKEY2}))
             return cards[-1]
 
         monkeypatch.setattr(cli, 'CardSession', lambda keycard, pin: CardSession(
