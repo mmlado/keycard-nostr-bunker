@@ -125,8 +125,9 @@ class CardIdentity:
 
     def remember(self, pubkey: bytes, key_uid: bytes) -> None:
         if self._pubkey is None or self._key_uid is None:
-            self._pubkey, self._key_uid = pubkey, key_uid
+            # A pubkey kept before its file is written would never be written.
             write_private(self.pubkey_file, f'{pubkey.hex()}\n{key_uid.hex()}\n')
+            self._pubkey, self._key_uid = pubkey, key_uid
 
     def _load(self) -> None:
         if not self.pubkey_file.exists():
