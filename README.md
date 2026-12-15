@@ -4,7 +4,7 @@
 
 A NIP-46 remote signer (bunker) that keeps your Nostr key on a [Keycard](https://keycard.tech).
 
-With a Keycard running applet 4.x, every signature and every ECDH shared secret is computed on the card. The private key never leaves the secure element. Any NIP-46 client (Coracle, noStrudel, Snort, Amethyst) connects to the bunker with a `bunker://` URL.
+With a Keycard running applet 4.x, every signature and every ECDH shared secret made with your Nostr key is computed on the card, and the bunker never has its private key. At a `key_path` under `m/44'/1237'` the card does not export it either; under `m/43'/60'/1581'`, where the default `key_path` is, any program that has the PIN can export it ([#19](https://github.com/mmlado/keycard-nostr-bunker/issues/19)). NIP-46 clients connect to the bunker with a `bunker://` URL; it has been tried with Coracle and noStrudel.
 
 ```
 Nostr client ──NIP-46──▶ relay ──NIP-46──▶ keycard-nostr-bunker ──PC/SC──▶ Keycard
@@ -83,7 +83,7 @@ The words are the only backup of your Nostr key; see [Backup and recovery](#back
 
 ## Backup and recovery
 
-**Your Nostr key** is on the card, and the words you wrote down at setup are its only copy. Keep them offline, never in a file or a photo. They restore the key in two ways:
+**Your Nostr key** is on the card, and the words you wrote down at setup are its only backup. Keep them offline, never in a file or a photo. They restore the key in two ways:
 
 - **On a new card:** load the same words and keep the same `key_path`. The npub stays the same, and so does the card's key UID, which comes from the key, so the bunker takes the new card as the old one.
 - **Without a card:** derive the key from the words on an offline machine and use it as an `nsec` in any client or signer. With `pip install embit`:
@@ -110,7 +110,7 @@ Check the backup once, right after setup: the public key it prints must be the `
 
 The first `keycard-nostr-bunker` run writes the config to `$XDG_CONFIG_HOME/keycard-nostr-bunker/config.toml`, or to `~/.config/keycard-nostr-bunker/config.toml` when `XDG_CONFIG_HOME` is unset or empty. With `XDG_CONFIG_HOME` set, the state still goes to `~/.config/keycard-nostr-bunker` unless `signer.key_file` names another place. In a terminal the first run asks a few questions first: the relays, what the card may sign, which certificate your card carries, whether to ask before admitting a client, and whether to store the PIN for running as a service. Enter keeps the suggested answer. Without a terminal it writes the defaults and says where. `keycard-nostr-bunker init` asks again later; it starts from the current values, keeps every setting it does not ask about, and backs up the old file first.
 
-The file is commented, and the rest is set by editing it. The loader is strict: an unknown key or a value of the wrong type is an error, and a config that holds a PIN or secret must be mode 0600. Every command that reads the config refuses it, before reading it, if other users can write to the file, to the directory it is in, or to the directory of any symbolic link followed on the way to it. `init` and a first run check the same before they ask or write anything.
+The file is commented, and the rest is set by editing it. The loader is strict: an unknown key or a value of the wrong type is an error, and a config that holds a PIN or secret must give group and others no access, as mode 0600 does. Every command that reads the config refuses it, before reading it, if group or others can write to the file, to the directory it is in, or to the directory of any symbolic link followed on the way to it. The owner and the other directories further up are not checked. `init` and a first run check the same before they ask or write anything.
 
 | Section | Key | Meaning |
 |---|---|---|
@@ -134,7 +134,7 @@ The key path decides the public key. The default is the EIP-1581 subtree, which 
 
 ### State files
 
-Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 directory. The bunker creates that directory itself. If other users can write to it, or, for an identity from `[[identity]]`, to `identities/` in it or to that identity's directory there, the bunker does not start. `url` and `clients` refuse too when an identity whose files they would read keeps them in or below such a directory. If other users can only enter or read the state directory or an identity's directory, the bunker says so at start and leaves it as it is, since it may be a directory you share.
+Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 directory. The bunker creates that directory itself. If group or others can write to it, or, for an identity from `[[identity]]`, to `identities/` in it or to that identity's directory there, the bunker does not start. The owner and the directories above the state directory are not checked. `url` and `clients` refuse too when an identity whose files they would read keeps them in or below such a directory. If group or others can only enter or read the state directory or an identity's directory, the bunker says so at start and leaves it as it is, since it may be a directory you share.
 
 | File | Holds |
 |---|---|
