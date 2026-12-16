@@ -11,6 +11,7 @@ import pytest
 from relays import FakeRelay, StandInRelay
 
 from keycard_nostr_bunker import relay as relay_module
+from keycard_nostr_bunker.cli import LOG_FORMAT, LOG_LINE_LIMIT, EscapingFormatter
 from keycard_nostr_bunker.relay import RelayConn, RelayPool
 
 LOGGER = 'keycard_nostr_bunker.relay'
@@ -507,6 +508,29 @@ def test_what_the_relay_says_is_logged(caplog):
         ('DEBUG', f'EOSE from {url}'),
         ('DEBUG', 'Ignored relay message: EOSE'),
         ('DEBUG', 'Ignored relay message: WHAT')]
+
+
+def test_long_text_from_a_relay_is_cut_in_the_log(caplog):
+    text = 'z' * 500000
+
+    async def main():
+        async with StandInRelay() as relay, running(relay):
+            await relay.next_message()
+            for message in (['OK', 'abcdef0123', False, text], ['NOTICE', text],
+                            ['CLOSED', 'nip46', text]):
+                await relay.send(message)
+            await relay.wait_for(lambda: logged(caplog, 'closed the subscription'))
+            return relay.url
+
+    url = asyncio.run(main())
+    formatter = EscapingFormatter(LOG_FORMAT)
+    said = [formatter.format(r) for r in logged(caplog, 'zzz')]
+    starts = [f'[WARNING] {url} rejected reply abcdef01: zzz',
+              f'[INFO] Relay notice from {url}: zzz',
+              f'[WARNING] {url} closed the subscription: zzz']
+    assert [line[line.index('['):][:len(start)] for line, start in zip(said, starts)] == starts
+    assert len(said) == 3
+    assert all(len(line) == LOG_LINE_LIMIT and line.endswith('zzz [cut]') for line in said)
 
 
 async def nothing_left_running(relay):

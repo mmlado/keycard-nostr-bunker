@@ -185,12 +185,53 @@ def test_log_lines_escape_control_characters():
 
 def test_tracebacks_keep_their_lines_but_not_escapes():
     try:
-        raise ValueError('bad\x1b]52;c;x\x07')
+        raise ValueError('bad\x1b]52;c;x\x07\rfake')
     except ValueError:
         failed = record('failed', exc_info=sys.exc_info())
     text = cli.EscapingFormatter(cli.LOG_FORMAT).format(failed)
-    assert text.count('\n') >= 3 and '\x1b' not in text and '\x07' not in text
-    assert "ValueError: bad\\x1b]52;c;x\\x07" in text
+    assert text.count('\n') >= 3 and not set('\x1b\x07\r') & set(text)
+    assert "ValueError: bad\\x1b]52;c;x\\x07\\rfake" in text
+
+
+def test_a_long_log_line_is_cut_and_says_so():
+    formatter = cli.EscapingFormatter(cli.LOG_FORMAT)
+    line = formatter.format(record('NIP-46 %s -> ok', 'x' * 60000))
+    assert len(line) == cli.LOG_LINE_LIMIT and line.endswith('xxx [cut]')
+
+
+def test_a_line_that_escaping_makes_too_long_is_cut():
+    formatter = cli.EscapingFormatter(cli.LOG_FORMAT)
+    line = formatter.format(record('%s', '\x00' * (cli.LOG_LINE_LIMIT // 2)))
+    assert len(line) == cli.LOG_LINE_LIMIT and line.endswith(' [cut]') and '\x00' not in line
+
+
+def test_a_line_at_the_limit_is_kept_whole():
+    formatter = cli.EscapingFormatter('%(message)s')
+    text = 'x' * cli.LOG_LINE_LIMIT
+    assert formatter.format(record('%s', text)) == text
+
+
+def raised(message):
+    try:
+        raise ValueError(message)
+    except ValueError:
+        return record('failed', exc_info=sys.exc_info())
+
+
+def test_each_traceback_line_is_cut_and_none_is_lost():
+    formatter = cli.EscapingFormatter(cli.LOG_FORMAT)
+    lines = formatter.format(raised('y' * 60000)).split('\n')
+    assert max(map(len, lines)) <= cli.LOG_LINE_LIMIT
+    assert len(lines) == len(formatter.format(raised('y')).split('\n'))
+    assert lines[-1].startswith('ValueError: yyy') and lines[-1].endswith(' [cut]')
+
+
+def test_each_stack_line_is_cut():
+    stacked = record('failed')
+    stacked.stack_info = 'Stack (most recent call last):\n' + 'w' * 60000
+    lines = cli.EscapingFormatter(cli.LOG_FORMAT).format(stacked).split('\n')
+    assert len(lines) == 3 and lines[1] == 'Stack (most recent call last):'
+    assert len(lines[2]) == cli.LOG_LINE_LIMIT and lines[2].endswith('www [cut]')
 
 
 @pytest.fixture
