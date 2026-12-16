@@ -26,6 +26,8 @@ from .terminal import Terminal
 log = logging.getLogger('keycard_nostr_bunker')
 
 LOG_FORMAT = '%(asctime)s [%(levelname)s] %(message)s'
+LOG_LINE_LIMIT = 1000
+CUT = ' [cut]'
 LOCAL_CONFIG = Path('config.toml')
 
 
@@ -67,24 +69,29 @@ def _choose(identity: Identity) -> str:
 
 
 class EscapingFormatter(logging.Formatter):
-    """Escapes control characters: log text from clients, relays and readers is untrusted.
+    """Escapes and cuts log lines: text from clients, relays and readers is untrusted.
 
-    In the message line that includes newlines, so nobody can fake a log line;
-    tracebacks keep theirs.
+    Control characters are escaped, in the message line newlines too, so nobody
+    can fake a log line; tracebacks keep theirs. No line is longer than
+    LOG_LINE_LIMIT characters.
     """
 
     def formatMessage(self, record: logging.LogRecord) -> str:
-        return _escape(super().formatMessage(record), keep='')
+        return _escape(super().formatMessage(record))
 
     def formatException(self, ei: Any) -> str:
-        return _escape(super().formatException(ei), keep='\n')
+        return '\n'.join(map(_escape, super().formatException(ei).split('\n')))
 
     def formatStack(self, stack_info: str) -> str:
-        return _escape(super().formatStack(stack_info), keep='\n')
+        return '\n'.join(map(_escape, super().formatStack(stack_info).split('\n')))
 
 
-def _escape(text: str, keep: str) -> str:
-    return ''.join(c if c.isprintable() or c in keep else repr(c)[1:-1] for c in text)
+def _escape(line: str) -> str:
+    # Escaping only lengthens text, so what lies past the limit need not be escaped.
+    escaped = ''.join(c if c.isprintable() else repr(c)[1:-1] for c in line[:LOG_LINE_LIMIT + 1])
+    if len(escaped) <= LOG_LINE_LIMIT:
+        return escaped
+    return escaped[:LOG_LINE_LIMIT - len(CUT)] + CUT
 
 
 def pubkey_arg(value: str) -> str:

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- A log line is cut at 1000 characters and then ends in `[cut]`; before, a client's method name and the text of a relay's NOTICE, refused reply or CLOSED were logged whole, at any length. A method name goes into the log and into an error to a client up to its first 32 characters (#27)
+
 ### Changed
 
 - keycard 0.8.0 or later is required. The bunker connects to a reader by its name instead of its place in the list of readers

@@ -14,6 +14,8 @@ from .signer import Signer, SignerUnavailable
 log = logging.getLogger(__name__)
 
 _HEX = re.compile(r'[0-9a-f]+')
+# The longest method the bunker serves is 14 characters.
+METHOD_SHOWN = 32
 
 
 class RequestError(Exception):
@@ -71,7 +73,8 @@ class Bunker:
             return None
         params = request.get('params')
         params = params if isinstance(params, list) else []
-        log.debug('%sNIP-46 %s from %s...', self._tag, method, client[:8])
+        shown = _shown(method)
+        log.debug('%sNIP-46 %s from %s...', self._tag, shown, client[:8])
 
         def fits(result: str) -> bool:
             return legacy or envelope.fits({'id': request_id, 'result': result, 'error': None})
@@ -82,19 +85,19 @@ class Bunker:
         except (RequestError, AdmissionError, SignerUnavailable) as e:
             result, error = '', str(e)
         except Exception as e:
-            log.exception('%sNIP-46 %s failed', self._tag, method)
-            result, error = '', f'{method} failed: {e}'
+            log.exception('%sNIP-46 %s failed', self._tag, shown)
+            result, error = '', f'{shown} failed: {e}'
 
         try:
             reply = self._reply(client, request_id, result, error, legacy)
         except ValueError as e:
-            log.warning('%sNIP-46 %s: cannot encrypt the reply: %s', self._tag, method, e)
-            error = f'{method} failed: reply exceeds the NIP-44 size limit'
+            log.warning('%sNIP-46 %s: cannot encrypt the reply: %s', self._tag, shown, e)
+            error = f'{shown} failed: reply exceeds the NIP-44 size limit'
             try:
                 reply = self._reply(client, request_id, '', error, legacy)
             except ValueError:
                 return None
-        log.info('%sNIP-46 %s -> %s', self._tag, _label(method, params), error or 'ok')
+        log.info('%sNIP-46 %s -> %s', self._tag, _label(shown, params), error or 'ok')
         return reply
 
     def _dispatch(self, method: str, params: list, client: str, source: str,
@@ -104,7 +107,7 @@ class Bunker:
             requested = params[2] if len(params) > 2 else None
             return self.admission.connect(client, secret, requested, source)
         if not self.admission.admitted(client):
-            log.info('%sNIP-46 %s from unauthorized %s', self._tag, method, client)
+            log.info('%sNIP-46 %s from unauthorized %s', self._tag, _shown(method), client)
             raise AdmissionError('unauthorized')
         if method == 'sign_event':
             return self._sign_event(params, fits)
@@ -122,7 +125,7 @@ class Bunker:
             case 'nip04_decrypt':
                 return nip04.decrypt(_param(params, 1), self._user_shared_x(_param(params, 0)))
             case _:
-                raise RequestError(f'unsupported method: {method}')
+                raise RequestError(f'unsupported method: {_shown(method)}')
 
     def _sign_event(self, params: list, fits: Callable[[str], bool]) -> str:
         unsigned = _unsigned(params)
@@ -214,6 +217,10 @@ def _label(method: str, params: list) -> str:
         except (RequestError, ValueError, TypeError, KeyError):
             pass
     return method
+
+
+def _shown(method: str) -> str:
+    return method if len(method) <= METHOD_SHOWN else method[:METHOD_SHOWN] + '...'
 
 
 def _param(params: list, index: int) -> Any:

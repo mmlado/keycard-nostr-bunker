@@ -200,6 +200,37 @@ def test_unknown_method():
     assert 'unsupported method' in call('delete_account', [])['error']
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('authorized', [True, False])
+def test_a_long_method_is_cut_in_the_log_and_in_the_error(caplog, authorized, legacy):
+    caplog.set_level(logging.DEBUG, logger='keycard_nostr_bunker.nip46')
+    reply = bunker(authorized=authorized).handle(request('m' * 60000, [], legacy), 'wss://test')
+    assert len(json.dumps(reply)) < 2048
+    shown = 'm' * 32 + '...'
+    error = f'unsupported method: {shown}' if authorized else 'unauthorized'
+    assert decrypt_reply(reply, legacy)['error'] == error
+    assert f'NIP-46 {shown} -> {error}' in caplog.messages
+    assert max(map(len, caplog.messages)) < 200
+
+
+def test_a_long_method_is_cut_in_the_warning_on_a_reply_too_big_to_encrypt(caplog):
+    caplog.set_level(logging.WARNING, logger='keycard_nostr_bunker.nip46')
+    # 1E15 comes back as 1000000000000000.0, so the reply outgrows the request.
+    ids = ','.join(['1E15'] * 6000)
+    body = f'{{"id": [{ids}], "method": "{"m" * 30000}", "params": []}}'
+    assert bunker().handle(raw_event(body)) is None
+    [warning] = [m for m in caplog.messages if 'cannot encrypt' in m]
+    assert warning.startswith(f'NIP-46 {"m" * 32}...: cannot encrypt the reply')
+    assert len(warning) < 200
+
+
+def test_an_unknown_method_of_up_to_32_characters_is_logged_and_answered_whole(caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker.nip46')
+    method = 'x' * 32
+    assert call(method, [])['error'] == f'unsupported method: {method}'
+    assert caplog.messages == [f'NIP-46 {method} -> unsupported method: {method}']
+
+
 def test_legacy_nip04_transport():
     assert call('ping', [], legacy=True)['result'] == 'pong'
 
