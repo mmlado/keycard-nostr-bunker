@@ -5,6 +5,8 @@ import json
 import time
 from typing import Any, Callable
 
+MAX_KIND = 65535
+
 
 def serialize(pubkey: str, created_at: int, kind: int, tags: list, content: str) -> bytes:
     return json.dumps(

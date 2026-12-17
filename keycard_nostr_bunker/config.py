@@ -11,6 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 from keycard.constants import DerivationSource
 from keycard.parsing.keypath import KeyPath
 
+from .nip01 import MAX_KIND
+
 DEFAULT_KEY_PATH = "m/43'/60'/1581'/0'/0"
 SIGNING_POLICIES = ('allowed_kinds', 'all')
 SIGNING_KINDS_SETTING = 'signing.allowed_kinds'
@@ -148,6 +150,7 @@ def _identity(values: Any, cfg: Config) -> IdentityConfig:
                          f'- and _, and not {DEFAULT_IDENTITY!r}')
     if not 0 <= entry.account <= MAX_ACCOUNT:
         raise ValueError(f'identity {entry.name}: account must be 0 to {MAX_ACCOUNT}')
+    _check_kinds(f'identity {entry.name}: allowed_kinds', entry.allowed_kinds)
     signing = cfg.signing
     lists_kinds = 'allowed_kinds' in values
     # Otherwise kinds listed for an identity under [signing] policy = "all" would limit nothing.
@@ -220,6 +223,11 @@ def normalize_relay_url(url: str) -> str:
     return urlunsplit((scheme, netloc, parts.path.rstrip('/'), parts.query, ''))
 
 
+def _check_kinds(setting: str, kinds: list[int]) -> None:
+    if not all(0 <= kind <= MAX_KIND for kind in kinds):
+        raise ValueError(f'{setting} must list only kinds from 0 to {MAX_KIND}')
+
+
 def _validate(cfg: Config) -> None:
     cfg.relay.urls = list(dict.fromkeys(normalize_relay_url(url) for url in cfg.relay.urls))
     for key in cfg.keycard.ca_public_keys:
@@ -229,6 +237,7 @@ def _validate(cfg: Config) -> None:
     validate_key_path(cfg.keycard.key_path)
     if cfg.signing.policy not in SIGNING_POLICIES:
         raise ValueError(f'signing.policy must be one of {SIGNING_POLICIES}')
+    _check_kinds(SIGNING_KINDS_SETTING, cfg.signing.allowed_kinds)
     for key in cfg.connection.authorized_clients:
         if len(key) != 64 or not _is_hex(key):
             raise ValueError(f'connection.authorized_clients: {key!r} is not '
