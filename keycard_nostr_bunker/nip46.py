@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 _HEX = re.compile(r'[0-9a-f]+')
 # The longest method the bunker serves is 14 characters.
 METHOD_SHOWN = 32
+BAD_KIND = f'kind must be an integer from 0 to {nip01.MAX_KIND}'
 
 
 class RequestError(Exception):
@@ -129,7 +130,9 @@ class Bunker:
 
     def _sign_event(self, params: list, fits: Callable[[str], bool]) -> str:
         unsigned = _unsigned(params)
-        kind = int(unsigned['kind'])
+        kind = _kind(unsigned)
+        if kind is None:
+            raise RequestError(BAD_KIND)
         if not self._approved(kind):
             raise RequestError(f'kind {kind} is not in {self._kinds}')
         # A signature is 64 bytes whatever it signs, so the reply's size is known before signing.
@@ -209,13 +212,21 @@ def _unsigned(params: list) -> dict[str, Any]:
     return unsigned
 
 
+def _kind(unsigned: dict[str, Any]) -> int | None:
+    kind = unsigned.get('kind')
+    # Not isinstance: JSON true would pass as an int.
+    return kind if type(kind) is int and 0 <= kind <= nip01.MAX_KIND else None
+
+
 def _label(method: str, params: list) -> str:
     """The method as the log shows it: for sign_event with the kind."""
     if method == 'sign_event':
         try:
-            return f'sign_event kind {int(_unsigned(params)["kind"])}'
-        except (RequestError, ValueError, TypeError, KeyError):
-            pass
+            kind = _kind(_unsigned(params))
+        except (RequestError, ValueError):
+            kind = None
+        if kind is not None:
+            return f'sign_event kind {kind}'
     return method
 
 

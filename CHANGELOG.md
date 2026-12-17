@@ -14,9 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - keycard 0.8.0 or later is required. The bunker connects to a reader by its name instead of its place in the list of readers
+- A config that lists a kind outside 0 to 65535 in `allowed_kinds`, under `[signing]` or under an `[[identity]]`, is refused (#75)
 
 ### Fixed
 
+- `sign_event` takes as a kind only a JSON integer from 0 to 65535. Any other kind, and an event without one, gets `kind must be an integer from 0 to 65535`. Before, it signed whatever `int()` read (`true` and `1.9` as kind 1, `"7"` as kind 7), signed kinds outside that range under `policy = "all"` or when listed, repeated a refused kind whole in the error, and gave no reply to a kind of `Infinity` (#75)
 - The README says which key paths the card exports the private key from, names only the clients the bunker was tried with, and says the config and state directory checks look at group and others bits, not at the owner or the directories further up
 
 ## [0.2.0] - 2026-12-15

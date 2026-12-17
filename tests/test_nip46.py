@@ -164,6 +164,48 @@ def test_log_names_the_signed_kind(caplog):
         'NIP-46 sign_event -> sign_event failed: Expecting value: line 1 column 1 (char 0)']
 
 
+BAD_KIND = 'kind must be an integer from 0 to 65535'
+NO_KIND = object()
+NOT_KINDS = [-1, 65536, int('9' * 4300), 1e308, 1.0, 1.9, True, False, 0.5,
+             '1', ' 7 ', '+7', '\u0667', 'x' * 300,
+             float('inf'), float('-inf'), float('nan'), None, [1], {}, NO_KIND]
+
+
+def unsigned_with(kind):
+    unsigned = {'content': '', 'created_at': 1700000000}
+    if kind is not NO_KIND:
+        unsigned['kind'] = kind
+    return unsigned
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('policy,kinds', [('all', []), ('allowed_kinds', [0, 1])])
+def test_a_kind_that_is_not_an_integer_from_0_to_65535_is_refused(caplog, policy, kinds, legacy):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker.nip46')
+    user = SignCounter()
+    b = bunker(policy, kinds, user=user)
+    for kind in NOT_KINDS:
+        r = call('sign_event', [unsigned_with(kind)], b, legacy)
+        assert (r['result'], r['error']) == ('', BAD_KIND)
+    assert user.signed == 0
+    assert caplog.messages == [f'NIP-46 sign_event -> {BAD_KIND}'] * len(NOT_KINDS)
+    assert not [r for r in caplog.records if r.exc_info]
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_a_listed_kind_outside_0_to_65535_is_refused(legacy):
+    user = SignCounter()
+    b = bunker('allowed_kinds', [70000], user=user)
+    r = call('sign_event', [unsigned_with(70000)], b, legacy)
+    assert (r['result'], r['error'], user.signed) == ('', BAD_KIND, 0)
+
+
+@pytest.mark.parametrize('kind', [0, 65535])
+def test_the_kinds_0_and_65535_are_signed(kind):
+    r = call('sign_event', [unsigned_with(kind)])
+    assert r['error'] is None and json.loads(r['result'])['kind'] == kind
+
+
 def test_nip44_encrypt_decrypt():
     peer = THIRD_PARTY.pubkey.hex()
     ciphertext = call('nip44_encrypt', [peer, 'secret note'])['result']

@@ -400,6 +400,26 @@ def test_bad_identities_are_refused(tmp_path, text, error):
         load_config(write(tmp_path, text))
 
 
+@pytest.mark.parametrize('kinds', ['[70000]', '[-1]', '[1, 70000]'])
+@pytest.mark.parametrize('policy', ['allowed_kinds', 'all'])
+def test_a_kind_outside_0_to_65535_under_signing_is_refused(tmp_path, policy, kinds):
+    with pytest.raises(ValueError, match=r'^signing\.allowed_kinds .*0 to 65535'):
+        load_config(write(tmp_path, f'[signing]\npolicy = "{policy}"\nallowed_kinds = {kinds}\n'))
+
+
+@pytest.mark.parametrize('kinds', ['[70000]', '[-1]', '[1, 70000]'])
+@pytest.mark.parametrize('policy', ['policy = "allowed_kinds"\n', 'policy = "all"\n', ''])
+def test_a_kind_outside_0_to_65535_under_an_identity_is_refused(tmp_path, policy, kinds):
+    with pytest.raises(ValueError, match=r'^identity agent: allowed_kinds .*0 to 65535'):
+        load_config(write(tmp_path, AGENT + policy + f'allowed_kinds = {kinds}\n'))
+
+
+def test_the_kinds_0_and_65535_load(tmp_path):
+    cfg = load_config(write(tmp_path, '[signing]\nallowed_kinds = [0, 65535]\n'
+                            + AGENT + 'allowed_kinds = [0, 65535]\n'))
+    assert cfg.signing.allowed_kinds == cfg.extra_identities[0].signing.allowed_kinds == [0, 65535]
+
+
 def test_names_may_hold_digits_dashes_and_underscores(tmp_path):
     cfg = load_config(write(tmp_path, f'[[identity]]\nname = "a-1_{"b" * 28}"\naccount = 0\n'
                             '[[identity]]\nname = "x"\naccount = 2147483647\n'))

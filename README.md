@@ -120,8 +120,8 @@ The file is commented, and the rest is set by editing it. The loader is strict: 
 | | `key_path` | Derivation path of the Nostr key, under `m/44'/1237'` or `m/43'/60'/1581'` |
 | | `trust_test_ca`, `ca_public_keys` | Extra Keycard CAs to trust |
 | `signer` | `key_file` | Bunker keypair file; the other state files live next to it |
-| `signing` | `policy` | `allowed_kinds` signs only the listed kinds; `all` signs everything |
-| | `allowed_kinds` | Event kinds to sign; the example config lists the usual ones |
+| `signing` | `policy` | `allowed_kinds` signs only the listed kinds; `all` signs every kind |
+| | `allowed_kinds` | Event kinds to sign, each from 0 to 65535; the example config lists the usual ones |
 | `connection` | `secret` | Secret in the bunker URL that admits a client; generated if empty |
 | | `rotate_secret` | Replace the secret once a client has used it, so a URL serves one client; on unless `secret` is set |
 | | `approve_clients` | Ask before admitting a client |
