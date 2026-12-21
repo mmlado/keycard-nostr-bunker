@@ -56,7 +56,7 @@ class Bunker:
             return None
         try:
             client = envelope.verify(event)
-            if not self.replay.admit(event['id'], event['created_at'],
+            if not self.replay.admit(event['id'], event['created_at'], client,
                                      self.admission.known(client)):
                 return None
         except (ValueError, TypeError, KeyError) as e:

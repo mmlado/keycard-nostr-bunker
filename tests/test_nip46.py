@@ -497,7 +497,34 @@ def test_strangers_do_not_reach_the_seen_file_or_crowd_out_known_clients(tmp_pat
         reply = b.handle(request('ping', [], client=stranger))
         assert decrypt_reply(reply, client=stranger)['error'] == 'unauthorized'
     assert b.handle(known) is None
-    assert path.read_text() == f"{known['id']} {known['created_at']}\n"
+    assert path.read_text() == f"{known['id']} {known['created_at']} {CLIENT.pubkey.hex()}\n"
+
+
+@pytest.mark.parametrize('approver', [None, defer], ids=['admitted', 'waiting for approval'])
+def test_a_known_client_cannot_crowd_out_another_client_s_requests(tmp_path, approver):
+    path = tmp_path / 'seen'
+    b = bunker(replay=ReplayWindow(path, limit=5), approver=approver)
+    served = request('ping', [])
+    assert b.handle(served) is not None
+    flooder = SoftwareSigner.generate()
+    b.handle(request('connect', [TRANSPORT.pubkey.hex(), SECRET], client=flooder))
+    assert b.admission.known(flooder.pubkey.hex())
+    assert b.admission.admitted(flooder.pubkey.hex()) is (approver is None)
+    for _ in range(20):
+        assert b.handle(request('ping', [], client=flooder)) is not None
+    assert b.handle(served) is None
+    assert bunker(replay=ReplayWindow(path, limit=5)).handle(served) is None
+
+
+def test_a_request_sent_while_waiting_for_approval_is_not_served_after_a_restart(tmp_path):
+    path = tmp_path / 'seen'
+    b = bunker(authorized=False, approver=defer, replay=ReplayWindow(path))
+    connect = request('connect', [TRANSPORT.pubkey.hex(), SECRET])
+    assert decrypt_reply(b.handle(connect))['error'] == 'pending approval'
+    waiting = request('ping', [])
+    assert decrypt_reply(b.handle(waiting))['error'] == 'unauthorized'
+    assert path.read_text() == f"{waiting['id']} {waiting['created_at']} {CLIENT.pubkey.hex()}\n"
+    assert bunker(replay=ReplayWindow(path)).handle(waiting) is None
 
 
 def test_a_strangers_replayed_connect_is_dropped():
