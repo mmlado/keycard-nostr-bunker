@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- The replay window keeps up to 4096 request ids for each known client. Before, all known clients shared that limit, so a client admitted to any identity, or waiting for approval at one, could send 4096 events and make the bunker forget a request of another client; replayed within 60 seconds of its `created_at`, that request was served a second time. A line in `seen` now ends with the client's pubkey, and lines written before still count (GHSA-v296-7v6x-rj38, reported by ClankCore)
+- The replay window keeps up to 4096 request ids for each known client. Before, all known clients shared that limit, so a client admitted to any identity, or waiting for approval at one, could send 4096 events and make the bunker forget a request of another client; replayed within 60 seconds of its `created_at`, that request was served a second time. A line in `seen` now ends with the client's pubkey, and the ids on lines written before are still refused (GHSA-v296-7v6x-rj38, reported by ClankCore)
 - A log line is cut at 1000 characters and then ends in `[cut]`; before, a client's method name and the text of a relay's NOTICE, refused reply or CLOSED were logged whole, at any length. A method name goes into the log and into an error to a client up to its first 32 characters (#27)
 
 ### Changed
@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A line in `seen` whose time is a digit that is not a decimal one, such as `²`, is skipped like any other damaged line; before, the bunker did not start
+- A line in `seen` whose time holds a digit that is not a decimal one, such as `²`, is skipped; before, the bunker did not start
 - `sign_event` takes as a kind only a JSON integer from 0 to 65535. Any other kind, and an event without one, gets `kind must be an integer from 0 to 65535`. Before, it signed whatever `int()` read (`true` and `1.9` as kind 1, `"7"` as kind 7), signed kinds outside that range under `policy = "all"` or when listed, repeated a refused kind whole in the error, and gave no reply to a kind of `Infinity` (#75)
 - The README says which key paths the card exports the private key from, names only the clients the bunker was tried with, and says the config and state directory checks look at group and others bits, not at the owner or the directories further up
 
