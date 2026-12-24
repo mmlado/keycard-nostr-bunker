@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from relays import FakeRelay, StandInRelay
 from terminals import Keyboard, Screen, approving, headless
+from test_admission import new_secret_in
 from test_state import files, refusal, unreadable_state
 
 from keycard_nostr_bunker import cli, envelope
@@ -206,6 +207,50 @@ def test_in_a_terminal_the_prompt_decides(tmp_path):
         terminal=terminal)
     assert answer(transport, b.published)['result'] == 'ack'
     assert screen.getvalue().count(' asks to connect.\nIt requests: sign_event:1\n') == 1
+
+
+without_a_secret = pytest.mark.parametrize('rest', [[], [None], ['']],
+                                           ids=['missing', 'null', 'empty'])
+
+
+def connect_in(state, rest, secret_file=None, **kwargs):
+    """One connect served in a new state directory, with this `secret` file if any."""
+    state.mkdir(mode=0o700)
+    cfg = config(state)
+    if secret_file is not None:
+        (state / 'secret').write_bytes(secret_file)
+    transport, relays = serve(
+        cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), *rest])], **kwargs)
+    return cfg, transport, relays
+
+
+@pytest.mark.parametrize('content', [b'', b'\n'])
+@without_a_secret
+def test_a_blank_secret_file_admits_no_client_without_a_secret(tmp_path, emitted, content, rest):
+    def refused_in(state, secret_file=None):
+        cfg, transport, (a, b) = connect_in(state, rest, secret_file)
+        assert answer(transport, b.published)['error'] == 'invalid secret'
+        assert not open_admission(cfg).admitted(CLIENT.pubkey.hex())
+        return emitted()
+
+    as_missing = refused_in(tmp_path / 'missing')
+    assert as_missing[0] and as_missing[1:] == ([], ('', ''))
+    assert refused_in(tmp_path / 'blank', content) == as_missing
+    assert new_secret_in(tmp_path / 'blank' / 'secret')
+
+
+@without_a_secret
+def test_a_terminal_shows_for_a_blank_secret_file_what_it_shows_for_a_missing_one(tmp_path, rest):
+    def shown_in(state, secret_file=None):
+        screen = Screen()
+        _, transport, _ = connect_in(state, rest, secret_file,
+                                     terminal=Terminal(Keyboard(tty=False), screen))
+        key, secret = transport.pubkey.hex(), (state / 'secret').read_text().strip()
+        return screen.getvalue().replace(key, '<key>').replace(secret, '<secret>')
+
+    as_missing = shown_in(tmp_path / 'missing')
+    assert 'secret=<secret>' in as_missing
+    assert shown_in(tmp_path / 'blank', b'\n') == as_missing
 
 
 def test_rotate_secret_rotates_and_announces(tmp_path, caplog):

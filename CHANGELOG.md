@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The replay window keeps up to 4096 request ids for each known client. Before, all known clients shared that limit, so a client admitted to any identity, or waiting for approval at one, could send 4096 events and make the bunker forget a request of another client; replayed within 60 seconds of its `created_at`, that request was served a second time. A line in `seen` now ends with the client's pubkey, and the ids on lines written before are still refused (GHSA-v296-7v6x-rj38, reported by ClankCore)
 - A log line is cut at 1000 characters and then ends in `[cut]`; before, a client's method name and the text of a relay's NOTICE, refused reply or CLOSED were logged whole, at any length. A method name goes into the log and into an error to a client up to its first 32 characters (#27)
+- A `secret` file that is empty or holds only whitespace gets a new secret, as a missing one does. Before, it stood for an empty secret, which a `connect` with no secret or an empty one matched: such a client was admitted, or was put up for approval when `approve_clients` is on, and `url` printed a URL without `secret=` (#84)
 
 ### Changed
 

@@ -139,7 +139,7 @@ Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 d
 | File | Holds |
 |---|---|
 | `signer.key` | the bunker key |
-| `secret` | the generated admission secret; `clients revoke` and `rotate_secret` replace it |
+| `secret` | the generated admission secret; `clients revoke` and `rotate_secret` replace it, and a file that is missing, empty or only whitespace gets a new one |
 | `clients` | admitted client pubkeys, with when and through which relay they came |
 | `pending` | clients waiting for approval, with the permissions they asked for |
 | `admission.lock` | lets the bunker and the `clients` commands take turns changing `clients`, `pending` and `secret` |

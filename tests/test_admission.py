@@ -1,10 +1,15 @@
 """Client admission, tested through its own interface; two instances on one
 state directory stand in for the bunker and the CLI."""
 
+import codecs
 import fcntl
+import locale
 import logging
 import os
+import re
+import secrets
 import stat
+import sys
 import threading
 
 import pytest
@@ -17,6 +22,25 @@ from keycard_nostr_bunker.state import StateDir
 A, B, C = ('a' * 64), ('b' * 64), ('c' * 64)
 SECRET = 's3cret'
 RELAY = 'wss://relay.example'
+# Whitespace outside ASCII is whitespace only where the file is read as UTF-8.
+utf8_only = pytest.mark.skipif(
+    not sys.flags.utf8_mode and codecs.lookup(locale.getencoding()).name != 'utf-8',
+    reason='the default encoding is not UTF-8')
+SPACE = [chr(code) for code in range(sys.maxunicode + 1) if chr(code).isspace()]
+NEW_SECRET = re.compile(r'[A-Za-z0-9_-]{22}')
+
+
+def each_space(content):
+    """One file per whitespace character: content(character) as bytes."""
+    return [pytest.param(content(c).encode(), id=f'U+{ord(c):04X}',
+                         marks=() if c.isascii() else utf8_only) for c in SPACE]
+
+
+BLANK = [b'', b'\n', b'  \n', b'\t\r\n', pytest.param(b' ' * 4096 + b'\n', id='4096 spaces'),
+         *each_space(lambda c: c + '\n')]
+QUIET = ([], [], ('', ''))
+REFUSAL = ([('keycard_nostr_bunker.admission', 'WARNING', f'connect from {A} with a wrong secret')],
+           [], ('', ''))
 
 
 def memory(**kwargs):
@@ -73,6 +97,169 @@ def test_secret_file_is_generated_private_and_shared(tmp_path):
     assert cli.secret == first
     (tmp_path / 'secret').unlink()
     assert bunker.secret not in ('', first)
+
+
+def loose(path, content):
+    path.write_bytes(content)
+    path.chmod(0o644)
+
+
+def new_secret_in(path):
+    content = path.read_bytes().decode(errors='replace')
+    return content[:-1] if content.endswith('\n') and NEW_SECRET.fullmatch(content[:-1]) else None
+
+
+@pytest.mark.parametrize('content', BLANK)
+def test_a_blank_secret_file_is_replaced_like_a_missing_one(tmp_path, emitted, content):
+    loose(tmp_path / 'secret', content)
+    rotations = []
+    bunker = Admission(StateDir(tmp_path), on_rotate=lambda: rotations.append(1))
+    cli = Admission(StateDir(tmp_path))
+    secret = bunker.secret
+    assert secret and new_secret_in(tmp_path / 'secret') == secret
+    assert mode(tmp_path / 'secret') == 0o600
+    assert cli.secret == secret and bunker.secret == secret
+    (tmp_path / 'secret').write_bytes(b'')
+    again = bunker.secret
+    assert again != secret and new_secret_in(tmp_path / 'secret') == again
+    assert rotations == []
+    other = tmp_path / 'other'
+    other.mkdir(mode=0o700)
+    loose(other / 'secret', content)
+    assert Admission(StateDir(other)).secret not in (secret, again)
+    assert emitted() == QUIET
+
+
+def test_the_secret_for_a_blank_file_is_made_as_for_a_missing_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(secrets, 'token_urlsafe', lambda nbytes: 'x' * nbytes)
+    loose(tmp_path / 'secret', b'\n')
+    assert Admission(StateDir(tmp_path)).secret == 'x' * 16
+
+
+def test_the_secret_for_a_blank_file_rotates_and_follows_the_file(tmp_path):
+    loose(tmp_path / 'secret', b'\n')
+    adm = Admission(StateDir(tmp_path), rotate=True)
+    secret = adm.secret
+    assert new_secret_in(tmp_path / 'secret') == secret
+    assert adm.connect(A, secret, '', RELAY) == 'ack'
+    assert new_secret_in(tmp_path / 'secret') not in (None, secret)
+    (tmp_path / 'secret').write_text('edited\n')
+    assert adm.secret == 'edited'
+
+
+def test_a_blank_secret_symlink_is_replaced_and_its_target_kept(tmp_path):
+    loose(tmp_path / 'target', b'\n')
+    state = tmp_path / 'state'
+    state.mkdir(mode=0o700)
+    (state / 'secret').symlink_to(tmp_path / 'target')
+    secret = Admission(StateDir(state)).secret
+    assert not (state / 'secret').is_symlink() and new_secret_in(state / 'secret') == secret
+    assert (tmp_path / 'target').read_bytes() == b'\n' and mode(tmp_path / 'target') == 0o644
+
+
+@pytest.mark.parametrize('content', BLANK)
+def test_a_connect_with_a_wrong_secret_replaces_a_blank_secret_file(tmp_path, emitted, content):
+    loose(tmp_path / 'secret', content)
+    adm = Admission(StateDir(tmp_path))
+    refused('invalid secret', adm.connect, A, 'wrong', '', RELAY)
+    assert emitted() == REFUSAL
+    assert new_secret_in(tmp_path / 'secret')
+
+
+@pytest.mark.parametrize('content', BLANK)
+def test_a_blank_secret_file_admits_nobody(tmp_path, emitted, content):
+    loose(tmp_path / 'secret', content)
+    adm = Admission(StateDir(tmp_path))
+    refused('invalid secret', adm.connect, A, '', '', RELAY)
+    assert emitted() == REFUSAL
+    assert not adm.admitted(A) and adm.clients() == []
+    secret = adm.secret
+    assert secret and new_secret_in(tmp_path / 'secret') == secret
+    assert adm.connect(A, secret, '', RELAY) == 'ack'
+
+
+def test_a_secret_file_emptied_under_a_running_bunker_is_replaced(tmp_path):
+    adm = Admission(StateDir(tmp_path))
+    first = adm.secret
+    assert adm.connect(B, first, '', RELAY) == 'ack'
+    clients = (tmp_path / 'clients').read_bytes()
+    (tmp_path / 'secret').write_bytes(b'')
+    refused('invalid secret', adm.connect, A, '', '', RELAY)
+    refused('invalid secret', adm.connect, A, first, '', RELAY)
+    secret = adm.secret
+    assert secret != first and new_secret_in(tmp_path / 'secret') == secret
+    assert not adm.admitted(A) and adm.admitted(B)
+    assert (tmp_path / 'clients').read_bytes() == clients
+
+
+def test_a_secret_file_emptied_while_a_client_waits_leaves_pending_alone(tmp_path):
+    adm = Admission(StateDir(tmp_path), approver=defer)
+    refused('pending approval', adm.connect, B, adm.secret, '', RELAY)
+    pending = (tmp_path / 'pending').read_bytes()
+    (tmp_path / 'secret').write_bytes(b'')
+    secret = adm.secret
+    assert secret and new_secret_in(tmp_path / 'secret') == secret
+    assert pending and (tmp_path / 'pending').read_bytes() == pending
+
+
+def test_a_blank_secret_file_that_cannot_be_replaced_admits_nobody(tmp_path):
+    loose(tmp_path / 'secret', b'\n')
+    (tmp_path / 'secret.tmp').mkdir()
+    adm = Admission(StateDir(tmp_path))
+    with pytest.raises(OSError):
+        adm.secret
+    with pytest.raises(OSError):
+        adm.connect(A, 'wrong', '', RELAY)
+    with pytest.raises((OSError, AdmissionError)):
+        adm.connect(A, '', '', RELAY)
+    assert not adm.admitted(A)
+
+
+def test_a_secret_file_emptied_that_cannot_be_replaced_drops_the_old_secret(tmp_path):
+    adm = Admission(StateDir(tmp_path))
+    first = adm.secret
+    (tmp_path / 'secret.tmp').mkdir()
+    (tmp_path / 'secret').write_bytes(b'')
+    with pytest.raises(OSError):
+        adm.secret
+    with pytest.raises(OSError):
+        adm.connect(A, first, '', RELAY)
+    assert not adm.admitted(A)
+
+
+def test_a_secret_file_that_is_not_text_admits_nobody(tmp_path):
+    loose(tmp_path / 'secret', b'\xff\n')
+    adm = Admission(StateDir(tmp_path))
+    for offered in '', '\ufffd', '\\xff':
+        with pytest.raises((UnicodeDecodeError, AdmissionError)):
+            adm.connect(A, offered, '', RELAY)
+    assert not adm.admitted(A)
+
+
+@pytest.mark.parametrize('content', each_space(lambda c: f'{c}abc{c}\n'))
+def test_whitespace_around_a_secret_is_not_part_of_it(tmp_path, content):
+    loose(tmp_path / 'secret', content)
+    adm = Admission(StateDir(tmp_path))
+    assert adm.secret == 'abc' and (tmp_path / 'secret').read_bytes() == content
+    assert mode(tmp_path / 'secret') == 0o644
+    assert adm.connect(A, 'abc', '', RELAY) == 'ack'
+
+
+@pytest.mark.parametrize('content,secret', [
+    (b'abc\n', 'abc'), (b'  abc  \n', 'abc'), (b'a b', 'a b'), (b'a\tb\n', 'a\tb'), (b'0\n', '0')])
+def test_a_secret_file_that_is_not_blank_is_kept(tmp_path, content, secret):
+    loose(tmp_path / 'secret', content)
+    adm = Admission(StateDir(tmp_path))
+    assert adm.secret == secret and (tmp_path / 'secret').read_bytes() == content
+    assert mode(tmp_path / 'secret') == 0o644
+    assert adm.connect(A, secret, '', RELAY) == 'ack'
+
+
+def test_a_fixed_secret_leaves_a_blank_secret_file_alone(tmp_path):
+    loose(tmp_path / 'secret', b'\n')
+    adm = Admission(StateDir(tmp_path), secret=SECRET)
+    refused('invalid secret', adm.connect, A, '', '', RELAY)
+    assert adm.secret == SECRET and (tmp_path / 'secret').read_bytes() == b'\n'
 
 
 # connect with the secret
