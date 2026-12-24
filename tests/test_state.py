@@ -58,7 +58,7 @@ def test_every_file_the_bunker_writes_is_in_the_layout(tmp_path):
     except AdmissionError:
         pass
     admission.approve('a' * 64)
-    ReplayWindow(state.seen).admit('id', int(time.time()), known=True)
+    ReplayWindow(state.seen).admit('id', int(time.time()), 'a' * 64, known=True)
     written = set(state.path.iterdir())
     assert written and written <= set(state.files())
 

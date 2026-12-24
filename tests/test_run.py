@@ -118,9 +118,9 @@ def test_a_pubkey_that_fails_otherwise_stops_the_run_and_the_session(tmp_path, m
     assert seen.served == [] and seen.stopped == 1
 
 
-def request(transport, method, params):
-    return envelope.seal({'id': method, 'method': method, 'params': params}, CLIENT,
-                         transport.pubkey.hex(), CLIENT.ecdh(transport.pubkey))
+def request(transport, method, params, client=CLIENT):
+    return envelope.seal({'id': method, 'method': method, 'params': params}, client,
+                         transport.pubkey.hex(), client.ecdh(transport.pubkey))
 
 
 def answer(transport, published):
@@ -236,10 +236,11 @@ def with_agent(cfg):
     return cfg
 
 
-def serve_identities(cfg, events, failing=(), terminal=None):
+def serve_identities(cfg, events, failing=(), terminal=None, in_turn=False):
     """Run every identity of cfg, hand each event to the first relay, and stop.
 
-    Without a terminal given, no one is at one.
+    Without a terminal given, no one is at one. With in_turn, an event is handed
+    over once the one before it was answered or dropped.
     """
     every = identities(cfg)
     keys = {identity.name: identity.make_bunker_key() for identity in every}
@@ -256,6 +257,8 @@ def serve_identities(cfg, events, failing=(), terminal=None):
             await asyncio.sleep(0)
         for make in events:
             await relays[0].on_request(make(keys), relays[0].url)
+            while in_turn and asyncio.all_tasks() - {task, asyncio.current_task()}:
+                await asyncio.sleep(0.001)
         stop.set()
         await task
 
@@ -264,9 +267,9 @@ def serve_identities(cfg, events, failing=(), terminal=None):
     return keys, relays
 
 
-def connect(name, cfg):
+def connect(name, cfg, client=CLIENT):
     secret = {i.name: i for i in identities(cfg)}[name].admission().secret
-    return lambda keys: request(keys[name], 'connect', [keys[name].pubkey.hex(), secret])
+    return lambda keys: request(keys[name], 'connect', [keys[name].pubkey.hex(), secret], client)
 
 
 def test_no_card_gives_each_identity_its_own_throwaway_key(tmp_path, monkeypatch, caplog):
@@ -357,6 +360,31 @@ def test_every_identity_shares_the_replay_window_of_the_default_one(tmp_path):
                            lambda keys: request(keys['agent'], 'ping', [])])
     assert (tmp_path / 'seen').exists()
     assert not (tmp_path / 'identities' / 'agent' / 'seen').exists()
+
+
+def test_a_client_of_one_identity_cannot_crowd_out_a_request_to_another(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, 'ReplayWindow', functools.partial(ReplayWindow, limit=5))
+    cfg = with_agent(config(tmp_path))
+    flooder = SoftwareSigner.generate()
+    ping = []
+
+    def the_same_ping(keys):
+        ping[:] = ping or [request(keys['default'], 'ping', [])]
+        return ping[0]
+
+    def flood(keys):
+        return request(keys['agent'], 'ping', [], flooder)
+
+    keys, relays = serve_identities(
+        cfg, [connect('default', cfg), the_same_ping, connect('agent', cfg, flooder),
+              *[flood] * 20, the_same_ping], in_turn=True)
+
+    def results(client, name):
+        return [envelope.unseal(event, client.ecdh(keys[name].pubkey))['result']
+                for event in relays[0].published if event['tags'] == [['p', client.pubkey.hex()]]]
+
+    assert results(flooder, 'agent') == ['ack'] + ['pong'] * 20
+    assert results(CLIENT, 'default') == ['ack', 'pong']
 
 
 def test_an_identity_with_its_own_fixed_secret_admits_with_it_and_keeps_it(tmp_path):
