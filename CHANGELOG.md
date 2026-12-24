@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - A log line is cut at 1000 characters and then ends in `[cut]`; before, a client's method name and the text of a relay's NOTICE, refused reply or CLOSED were logged whole, at any length. A method name goes into the log and into an error to a client up to its first 32 characters (#27)
+- A `secret` file that is empty or holds only whitespace gets a new secret, as a missing one does. Before, it stood for an empty secret, which a `connect` with no secret or an empty one matched: such a client was admitted, or was put up for approval when `approve_clients` is on, and `url` printed a URL without `secret=` (#84)
 
 ### Changed
 

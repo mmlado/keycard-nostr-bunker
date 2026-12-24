@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from terminals import Keyboard, Screen, headless
+from test_admission import new_secret_in
 from test_config import NOT_TOML, writable, writable_file, writable_link
 from test_configure import answers
 from test_state import files, refusal, unreadable_state
@@ -134,6 +135,18 @@ def test_revoke_warns_when_the_secret_is_fixed(tmp_path, caplog):
 def test_url_needs_a_signer_key(tmp_path, caplog):
     assert main(['url', *config(tmp_path)]) == 1
     assert 'run the bunker once' in caplog.text
+
+
+def test_url_replaces_a_blank_secret_file(tmp_path, emitted):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n')
+    key = SoftwareSigner.generate()
+    key.save(tmp_path / 'signer.key')
+    (tmp_path / 'secret').write_bytes(b'\n')
+    assert main(['url', *c]) == 0
+    secret = new_secret_in(tmp_path / 'secret')
+    assert secret
+    url = f'bunker://{key.pubkey.hex()}?relay=wss://r&secret={secret}\n'
+    assert emitted() == ([], [], (url, ''))
 
 
 def test_explicit_missing_config_is_an_error(tmp_path, caplog):

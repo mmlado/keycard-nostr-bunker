@@ -198,7 +198,12 @@ class _Secret:
             if stamp is None:
                 return self.rotate()
             if stamp != self._stamp:
-                self._value = self._path.read_text().strip()
+                value = self._path.read_text().strip()
+                if not value:
+                    # An empty secret would match a connect that carries none.
+                    return self.rotate()
+                # Value first: a reader that sees the new stamp must also see the new value.
+                self._value = value
                 self._stamp = stamp
         return self._value
 
