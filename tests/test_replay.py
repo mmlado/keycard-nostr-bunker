@@ -1,5 +1,7 @@
+import math
 import random
 import stat
+from time import time as wall_clock
 
 import pytest
 
@@ -10,6 +12,10 @@ from keycard_nostr_bunker.replay import (COMPACT_SLACK, RETENTION, STRANGER_LIMI
 NOW = 1_000_000
 A = 'a' * 64
 B = 'b' * 64
+C = 'c' * 64
+# An integer from 2**1024 - 2**970 on does not convert to a float.
+FLOAT_END = 2 ** 1024 - 2 ** 970
+BEYOND_FLOAT = [FLOAT_END, -FLOAT_END, 2 ** 1024, -(2 ** 1024), 10 ** 400, -10 ** 400, 10 ** 4299]
 
 
 def clock(start=NOW):
@@ -30,6 +36,29 @@ def test_fresh_on_both_sides_of_now():
     assert window.admit('past', NOW - WINDOW, A, known=True)
     assert window.admit('future', NOW + WINDOW, A, known=True)
     for created_at in (NOW - WINDOW - 1, NOW + WINDOW + 1):
+        with pytest.raises(ValueError, match='window'):
+            window.admit('stale', created_at, A, known=True)
+
+
+def test_the_clock_s_fraction_of_a_second_counts():
+    window = ReplayWindow(now=lambda: 5_000_000_000.5)
+    assert window.admit('past', 4_999_999_941, A, known=True)
+    assert window.admit('future', 5_000_000_060, A, known=True)
+    for created_at in (4_999_999_940, 5_000_000_061):
+        with pytest.raises(ValueError, match='window'):
+            window.admit('stale', created_at, A, known=True)
+
+
+def test_the_default_clock_counts_the_fraction_of_a_second():
+    last_whole_second = math.ceil(wall_clock()) - 1
+    # 60 s old to a clock in whole seconds, older to one that counts the fraction.
+    with pytest.raises(ValueError, match='window'):
+        ReplayWindow().admit('stale', last_whole_second - WINDOW, A, known=True)
+
+
+def test_a_created_at_beyond_a_float_is_not_fresh():
+    window = ReplayWindow(now=lambda: float(NOW))
+    for created_at in BEYOND_FLOAT:
         with pytest.raises(ValueError, match='window'):
             window.admit('stale', created_at, A, known=True)
 
@@ -150,6 +179,46 @@ def test_a_line_that_is_not_an_id_and_a_time_is_dropped(tmp_path):
     assert window.admit('id', NOW, A, known=True)
 
 
+DAMAGED = {
+    'a blank and no time after the id': b'id ',
+    'a time with a sign': f'id +{NOW} {A}'.encode(),
+    'a time of 4301 digits': b'id ' + b'9' * 4301,
+    'a time of 4301 digits before a pubkey': b'id ' + b'9' * 4301 + f' {A}'.encode(),
+    'a byte that is not ASCII in the id': f'id\xff {NOW} {A}'.encode('latin-1'),
+    'a byte that is not ASCII in the time': f'id {NOW}\xff {A}'.encode('latin-1'),
+    'a byte that is not ASCII in the pubkey': f'id {NOW} {A[1:]}\xff'.encode('latin-1'),
+    'an id in UTF-8': f'id\u00e9 {NOW} {A}'.encode(),
+    'a word for the pubkey': f'id {NOW} word'.encode(),
+    'a pubkey of 63 characters': f'id {NOW} {A[1:]}'.encode(),
+    'a pubkey of 65 characters': f'id {NOW} {A}a'.encode(),
+    'a pubkey in capitals': f'id {NOW} {A.upper()}'.encode(),
+    'a pubkey with a g': f'id {NOW} {A[1:]}g'.encode(),
+}
+
+
+@pytest.mark.parametrize('damaged', DAMAGED.values(), ids=DAMAGED)
+def test_a_damaged_line_is_dropped_and_the_lines_around_it_are_kept(tmp_path, damaged):
+    path = tmp_path / 'seen'
+    path.write_bytes(f'before {NOW} {A}\n'.encode() + damaged + f'\nafter {NOW} {B}\n'.encode())
+    window = ReplayWindow(path, now=lambda: NOW)
+    assert lines(path) == [f'before {NOW} {A}', f'after {NOW} {B}']
+    assert window.admit('id', NOW, A, known=True)
+
+
+def test_blanks_around_the_fields_of_a_line_do_not_matter(tmp_path):
+    path = tmp_path / 'seen'
+    path.write_text(f' \tnamed  {NOW}\t{A} \r\n  old\t{NOW} \n')
+    ReplayWindow(path, now=lambda: NOW)
+    assert lines(path) == [f'named {NOW} {A}', f'old {NOW}']
+
+
+def test_a_time_of_19_digits_is_the_longest_that_is_read(tmp_path):
+    path = tmp_path / 'seen'
+    path.write_text(f"kept {'9' * 19} {A}\ndropped {'9' * 20} {A}\n")
+    ReplayWindow(path, now=lambda: NOW)
+    assert lines(path) == [f"kept {'9' * 19} {A}"]
+
+
 def test_an_id_on_two_lines_is_counted_once(tmp_path):
     path = tmp_path / 'seen'
     path.write_text(f'twice {NOW} {A}\n' * 2)
@@ -183,7 +252,7 @@ def test_a_rewrite_takes_expired_ids_out_of_their_client_s_count(tmp_path, monke
     path = tmp_path / 'seen'
     time, now = clock()
     window = ReplayWindow(path, now=now, limit=2)
-    window.admit('ahead', NOW + WINDOW, 'c' * 64, known=True)
+    window.admit('ahead', NOW + WINDOW, C, known=True)
     window.admit('behind', NOW - WINDOW, B, known=True)
     time[0] = NOW + WINDOW + 1
     for i in range(8):
@@ -220,7 +289,7 @@ def test_the_window_remembers_what_two_plain_lists_would(tmp_path, monkeypatch):
             event = rng.choice(sent)
         else:
             # Never dated ahead: expired ids then precede fresh ones, so rewrites change no answer.
-            event = (f'id{step}', time[0], rng.choice('abc'))
+            event = (f'id{step}', time[0], rng.choice((A, B, C)))
             sent.append(event)
         is_known = rng.random() < 0.7
         is_new = event not in known and event not in strangers

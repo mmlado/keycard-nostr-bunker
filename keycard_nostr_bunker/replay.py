@@ -1,6 +1,7 @@
 """The replay window: which request events are fresh, and not served before."""
 
 import os
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -16,6 +17,8 @@ KNOWN_LIMIT = 4096
 STRANGER_LIMIT = 1024
 # Keeps a file with few live ids from being rewritten at almost every request.
 COMPACT_SLACK = 256
+# A time of at most 19 digits, as a 64-bit clock gives: int() raises on more than 4300.
+_LINE = re.compile(rb'\s*([!-~]+)\s+([0-9]{1,19})(?:\s+([0-9a-f]{64}))?\s*')
 
 
 class ReplayWindow:
@@ -45,8 +48,11 @@ class ReplayWindow:
         """Record an event from client that may be served. False if it was served
         before; ValueError if it is not fresh. Call it only after the signature
         checked out, or a forged event could block the real one or count against
-        another client's limit."""
-        if abs(self._now() - created_at) > WINDOW:
+        another client's limit. client is the pubkey that signed it. A line of the
+        file whose third field is not 64 lower-case hex characters is skipped at the
+        next start."""
+        # Not abs(now - created_at): that raises OverflowError for an integer no float can hold.
+        if not created_at - WINDOW <= self._now() <= created_at + WINDOW:
             raise ValueError(f'created_at {created_at} is outside the {WINDOW}s window')
         with self._lock:
             if event_id in self._known or event_id in self._strangers:
@@ -74,11 +80,14 @@ class _SeenIds:
         self._by_owner: dict[str, deque[str]] = {}
         self._lines = 0
         if path is not None and path.exists():
-            for line in path.read_text().splitlines():
-                fields = line.split()
-                # Two fields: written before ids had owners.
-                if len(fields) in (2, 3) and fields[1].isdecimal() and fields[0] not in self._ids:
-                    self._add(fields[0], int(fields[1]), ''.join(fields[2:]))
+            for line in path.read_bytes().splitlines():
+                match = _LINE.fullmatch(line)
+                if match is None:
+                    continue
+                # No third field: written before ids had owners.
+                event_id, created_at, owner = (field.decode() for field in match.groups(b''))
+                if event_id not in self._ids:
+                    self._add(event_id, int(created_at), owner)
             self._compact()
 
     def __contains__(self, event_id: str) -> bool:

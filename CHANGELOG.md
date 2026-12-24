@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A line in `seen` whose time holds a digit that is not a decimal one, such as `²`, is skipped; before, the bunker did not start
+- A request event with a valid id and signature, whose `created_at` is an integer of up to 4300 digits that does not convert to a float, is rejected with one warning, as any event more than 60 seconds from the clock is; before, the log got `NIP-46 request handling failed` and a traceback (#80)
+- A line in `seen` that holds a byte outside ASCII, or a time of more than 19 digits, is skipped. Before, the bunker did not start when `seen` was not UTF-8 text, or held a time of more than 4300 digits or a time with a digit that is not a decimal one, such as `²`
 - `sign_event` takes as a kind only a JSON integer from 0 to 65535. Any other kind, and an event without one, gets `kind must be an integer from 0 to 65535`. Before, it signed whatever `int()` read (`true` and `1.9` as kind 1, `"7"` as kind 7), signed kinds outside that range under `policy = "all"` or when listed, repeated a refused kind whole in the error, and gave no reply to a kind of `Infinity` (#75)
 - The README says which key paths the card exports the private key from, names only the clients the bunker was tried with, and says the config and state directory checks look at group and others bits, not at the owner or the directories further up
 
