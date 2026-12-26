@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from relays import FakeRelay, StandInRelay
 from terminals import Keyboard, Screen, approving, headless
-from test_admission import new_secret_in
+from test_admission import Call, held_elsewhere, new_secret_in, root_ignores_modes
 from test_state import files, refusal, unreadable_state
 
 from keycard_nostr_bunker import cli, envelope
@@ -496,6 +496,26 @@ def test_off_a_terminal_no_url_is_printed_at_start(tmp_path, capsys):
     serve_identities(with_agent(config(tmp_path)), [],
                      terminal=Terminal(Keyboard(tty=False), screen))
     assert screen.getvalue() == '' and capsys.readouterr().out == ''
+
+
+def test_a_starting_bunker_waits_for_the_lock_file(tmp_path):
+    screen = Screen()
+    with held_elsewhere(tmp_path):
+        start = Call(lambda: serve(config(tmp_path), [],
+                                   terminal=Terminal(Keyboard(tty=False), screen)))
+        assert not start.returned_within(0.3) and screen.getvalue() == ''
+    start.result()
+    assert 'bunker://' in screen.getvalue()
+
+
+@root_ignores_modes
+def test_a_bunker_does_not_start_where_an_identity_s_lock_file_cannot_be_opened(tmp_path):
+    cfg = with_agent(config(tmp_path))
+    agent = identities(cfg)[1]
+    agent.make_bunker_key()
+    agent.state.admission_lock.touch(mode=0)
+    with pytest.raises(PermissionError, match='identities/agent/admission.lock'):
+        serve_identities(cfg, [])
 
 
 def test_each_relay_is_asked_for_the_request_events_of_every_identity(tmp_path):

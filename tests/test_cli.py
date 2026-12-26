@@ -2,13 +2,15 @@ import errno
 import logging
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from terminals import Keyboard, Screen, headless
-from test_admission import new_secret_in
+from test_admission import (Call, held_elsewhere, new_secret_in, root_ignores_modes,
+                            secret_files)
 from test_config import NOT_TOML, writable, writable_file, writable_link
 from test_configure import answers
 from test_state import files, refusal, unreadable_state
@@ -147,6 +149,66 @@ def test_url_replaces_a_blank_secret_file(tmp_path, emitted):
     assert secret
     url = f'bunker://{key.pubkey.hex()}?relay=wss://r&secret={secret}\n'
     assert emitted() == ([], [], (url, ''))
+
+
+def read_all(fd):
+    """What has reached a pty that is set not to block."""
+    seen = b''
+    while True:
+        try:
+            seen += os.read(fd, 4096)
+        except BlockingIOError:
+            return seen
+
+
+def test_url_waits_for_the_lock_file_without_a_notice_at_a_terminal(tmp_path):
+    c = config(tmp_path, '[relay]\nurls = ["wss://r"]\n')
+    key = SoftwareSigner.generate()
+    key.save(tmp_path / 'signer.key')
+    terminal, other = os.openpty()
+    os.set_blocking(terminal, False)
+    child = None
+    try:
+        with held_elsewhere(tmp_path):
+            child = subprocess.Popen(
+                [sys.executable, '-m', 'keycard_nostr_bunker', 'url', *c],
+                stdin=other, stdout=other, stderr=other, cwd=Path(cli.__file__).parents[1])
+            with pytest.raises(subprocess.TimeoutExpired):
+                child.wait(1.5)
+            assert read_all(terminal) == b'' and secret_files(tmp_path) == (None, None)
+        assert child.wait(10) == 0
+        secret = new_secret_in(tmp_path / 'secret')
+        assert secret
+        url = f'bunker://{key.pubkey.hex()}?relay=wss://r&secret={secret}\r\n'
+        assert read_all(terminal) == url.encode()
+    finally:
+        if child is not None:
+            child.kill()
+            child.wait()
+        os.close(terminal)
+        os.close(other)
+
+
+@root_ignores_modes
+def test_url_and_reads_of_the_secret_raise_where_the_lock_file_cannot_be_made(tmp_path, capfd):
+    state = tmp_path / 'state'
+    state.mkdir(mode=0o700)
+    c = config(state, '[relay]\nurls = ["wss://r"]\n')
+    SoftwareSigner.generate().save(state / 'signer.key')
+    (state / 'secret').write_bytes(b'abc\n')
+    listing = sorted(os.listdir(state))
+    assert 'admission.lock' not in listing
+    state.chmod(0o500)
+    try:
+        for call in (lambda: Admission(StateDir(state)).secret,
+                     lambda: Admission(StateDir(state), secret='s3cret').secret,
+                     lambda: main(['url', *c])):
+            with pytest.raises(PermissionError):
+                Call(call).result()
+        assert sorted(os.listdir(state)) == listing
+    finally:
+        state.chmod(0o700)
+    assert capfd.readouterr() == ('', '') and (state / 'secret').read_bytes() == b'abc\n'
 
 
 def test_explicit_missing_config_is_an_error(tmp_path, caplog):
@@ -459,9 +521,6 @@ def test_init_refuses_a_config_others_can_change(tmp_path, caplog, dir_mode, fil
     error = writable(shared) if dir_mode & 0o022 else writable_file(path.resolve())
     assert caplog.messages[-1] == f'{path}: {error}'
     assert sorted(shared.iterdir()) == ([path] if file_mode else [])
-
-
-root_ignores_modes = pytest.mark.skipif(os.geteuid() == 0, reason='root reads and writes any mode')
 
 
 def answered(monkeypatch, *replies, pins=()):
