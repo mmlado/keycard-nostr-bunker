@@ -108,7 +108,7 @@ def install_service(cfg: Config, config_path: Path) -> int:
         return 1
     try:
         path = service.install(config_path)
-    except (OSError, subprocess.CalledProcessError) as e:
+    except (OSError, subprocess.CalledProcessError, service.PathError) as e:
         log.error('Service install failed: %s', e)
         return 1
     print(f'Installed and started {path}')
