@@ -273,7 +273,8 @@ async def run(cfg: Config, served: list[tuple[Identity, Signer]], terminal: Term
     """
     approve = cfg.connection.approve_clients
     if approve:
-        how = 'a prompt here' if terminal.asks else 'keycard-nostr-bunker clients approve <pubkey>'
+        how = ('a prompt here' if terminal.prompts
+               else 'keycard-nostr-bunker clients approve <pubkey>')
         log.info('New clients need approval: %s', how)
 
     # One window for all: it goes by event id, which no two identities share.
@@ -294,10 +295,9 @@ async def run(cfg: Config, served: list[tuple[Identity, Signer]], terminal: Term
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
     pool.start()
-
-    for identity, bunker in bunkers:
-        show_url(identity, identity.url(bunker.admission), 'Bunker ready', terminal)
     try:
+        for identity, bunker in bunkers:
+            show_url(identity, identity.url(bunker.admission), 'Bunker ready', terminal)
         await stop.wait()
     finally:
         log.info('Shutting down')

@@ -43,8 +43,9 @@ secret = ""
 # url` for each new client. Off when the secret above is set. With false, one
 # URL admits any number of clients until a `clients revoke`.
 rotate_secret = true
-# Ask before admitting a client: a prompt when running in a terminal,
-# otherwise `keycard-nostr-bunker clients approve <pubkey>` while the client waits.
+# Ask before admitting a client: a prompt with stdin and stdout on a terminal
+# and the bunker not in its background, now or when it began to serve; otherwise
+# `keycard-nostr-bunker clients approve <pubkey>` while the client waits.
 approve_clients = false
 # Client pubkeys, 64 hex characters, admitted without the secret: for example
 # an app whose key you already know. Read at start; to revoke one, run
