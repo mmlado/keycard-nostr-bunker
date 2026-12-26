@@ -11,9 +11,13 @@ import secrets
 import stat
 import sys
 import threading
+import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
+from keycard_nostr_bunker import admission
 from keycard_nostr_bunker.admission import (CONFIG, PENDING_LIMIT, Admission, AdmissionError,
                                             ClientRecord, defer)
 from keycard_nostr_bunker.perms import Permissions
@@ -546,3 +550,284 @@ def test_with_a_name_the_log_says_whose_client_it_is(tmp_path, caplog):
         f'[agent] client {A} approved, requested: nothing listed',
         f'[agent] client {B} refused',
         f'[agent] client {B} admitted, requested: nothing listed']
+
+
+# reads of the secret take the lock file
+
+root_ignores_modes = pytest.mark.skipif(os.geteuid() == 0, reason='root reads and writes any mode')
+NO_SECRET = pytest.mark.parametrize('content', [None, b'\n'], ids=['missing', 'blank'])
+LOCK_NAMES = {name: getattr(fcntl, name) for name in ('LOCK_EX', 'LOCK_SH', 'LOCK_NB', 'LOCK_UN')}
+
+
+def place(state, content):
+    """Make the secret file hold content, by a rename as a rotation does; None removes it."""
+    if content is None:
+        (state / 'secret').unlink(missing_ok=True)
+    else:
+        (state / 'placed').write_bytes(content)
+        os.replace(state / 'placed', state / 'secret')
+
+
+def secret_files(state):
+    """The bytes of secret and of secret.tmp, None for one that is not there."""
+    return tuple(path.read_bytes() if path.exists() else None
+                 for path in (state / 'secret', state / 'secret.tmp'))
+
+
+@contextmanager
+def held_elsewhere(state):
+    """A second open of admission.lock, locked as another process holds it."""
+    fd = os.open(state / 'admission.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def lock_is_free(state):
+    fd = os.open(state / 'admission.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+class Call:
+    """call() in a daemon thread, so one that never returns fails its test and ends with the run."""
+
+    def __init__(self, call):
+        self._done, self._outcome = threading.Event(), []
+
+        def run():
+            try:
+                self._outcome.append((call(), None))
+            except BaseException as e:
+                self._outcome.append((None, e))
+            self._done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def returned_within(self, seconds):
+        return self._done.wait(seconds)
+
+    def result(self):
+        assert self._done.wait(5), 'the call did not return'
+        value, raised = self._outcome[0]
+        if raised is not None:
+            raise raised
+        return value
+
+
+def wrapped_flock(monkeypatch, after=None):
+    """Wrap the flock that admission.py calls; its calls come back as [operation, returned]."""
+    calls = []
+
+    def flock(fd, operation):
+        call = [operation, False]
+        calls.append(call)
+        fcntl.flock(fd, operation)
+        call[1] = True
+        if after is not None:
+            after(fd, operation)
+
+    monkeypatch.setattr(admission, 'fcntl', SimpleNamespace(flock=flock, **LOCK_NAMES))
+    return calls
+
+
+def waits_without_a_time_limit(read, calls, state, files):
+    """The read is in one blocking flock, and still is once the clocks say an hour more."""
+    def waiting():
+        assert not read.returned_within(0.3)
+        assert calls == [[fcntl.LOCK_EX, False]]
+        assert secret_files(state) == files
+
+    waiting()
+    with pytest.MonkeyPatch.context() as clocks:
+        for clock in ('monotonic', 'time'):
+            real = getattr(time, clock)
+            clocks.setattr(time, clock, lambda real=real: real() + 3600)
+        clocks.setattr(time, 'sleep', lambda seconds: None)
+        waiting()
+
+
+@pytest.mark.parametrize('content,read_before', [
+    (None, False), (b'\n', False), (b'abc\n', False), (b'abc\n', True)],
+    ids=['missing', 'blank', 'abc', 'abc, read before'])
+def test_a_read_of_the_secret_waits_for_the_lock_file(tmp_path, monkeypatch, emitted, content,
+                                                      read_before):
+    rotations = []
+    adm = Admission(StateDir(tmp_path), on_rotate=lambda: rotations.append(1))
+    place(tmp_path, content)
+    if read_before:
+        assert adm.secret == 'abc'
+    with held_elsewhere(tmp_path):
+        # The holder is halfway through a rotation: the read must not look at the files yet.
+        (tmp_path / 'secret.tmp').write_bytes(b'held\n')
+        calls = wrapped_flock(monkeypatch)
+        read = Call(lambda: adm.secret)
+        waits_without_a_time_limit(read, calls, tmp_path, (content, b'held\n'))
+        os.replace(tmp_path / 'secret.tmp', tmp_path / 'secret')
+    assert read.result() == 'held'
+    assert secret_files(tmp_path) == (b'held\n', None)
+    assert rotations == [] and emitted() == QUIET
+
+
+def test_a_read_of_a_fixed_secret_waits_for_the_lock_file(tmp_path, monkeypatch, emitted):
+    rotations = []
+    adm = Admission(StateDir(tmp_path), secret=SECRET, on_rotate=lambda: rotations.append(1))
+    with held_elsewhere(tmp_path):
+        calls = wrapped_flock(monkeypatch)
+        read = Call(lambda: adm.secret)
+        waits_without_a_time_limit(read, calls, tmp_path, (None, None))
+    assert read.result() == SECRET
+    assert secret_files(tmp_path) == (None, None)
+    assert rotations == [] and emitted() == QUIET
+
+
+@root_ignores_modes
+@pytest.mark.parametrize('content', [None, b'\n', b'abc\n'], ids=['missing', 'blank', 'abc'])
+def test_a_read_of_the_secret_raises_where_the_lock_file_cannot_be_opened(tmp_path, content):
+    place(tmp_path, content)
+    (tmp_path / 'admission.lock').touch(mode=0)
+    with pytest.raises(PermissionError):
+        Call(lambda: Admission(StateDir(tmp_path)).secret).result()
+    assert secret_files(tmp_path) == (content, None)
+
+
+class OsWithClose:
+    """The os module as admission.py sees it, with each close() reported once it is done."""
+
+    def __init__(self, after_close):
+        self._after_close = after_close
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def close(self, fd):
+        os.close(fd)
+        self._after_close(fd)
+
+
+@NO_SECRET
+def test_a_read_that_makes_the_secret_keeps_the_lock_until_it_has_the_stamp(
+        tmp_path, monkeypatch, emitted, content):
+    place(tmp_path, content)
+    rotations = []
+    first, second = (Admission(StateDir(tmp_path), on_rotate=lambda: rotations.append(1))
+                     for _ in range(2))
+    written, at_release, locked = [], [], set()
+    real_write = admission.write_private
+
+    def released(fd):
+        """The first time the read gives the lock up, another process replaces the secret."""
+        if fd in locked and not at_release:
+            at_release.append(list(written))
+            with held_elsewhere(tmp_path):
+                place(tmp_path, b'other\n')
+
+    def after_flock(fd, operation):
+        if operation & fcntl.LOCK_EX:
+            locked.add(fd)
+        if operation == fcntl.LOCK_UN:
+            released(fd)
+
+    def write_private(path, text):
+        real_write(path, text)
+        if path.name == 'secret':
+            written.append(text)
+
+    monkeypatch.setattr(admission, 'write_private', write_private)
+    monkeypatch.setattr(admission, 'os', OsWithClose(released))
+    wrapped_flock(monkeypatch, after_flock)
+    made = Call(lambda: first.secret).result()
+    assert NEW_SECRET.fullmatch(made)
+    assert at_release == [[made + '\n']] and written == [made + '\n']
+    assert (tmp_path / 'secret').read_bytes() == b'other\n'
+    assert [first.secret, second.secret, first.secret] == ['other'] * 3
+    assert rotations == [] and emitted() == QUIET
+
+
+def at_once(calls):
+    """Each call in a thread of its own, all let go together."""
+    barrier = threading.Barrier(len(calls))
+
+    def after_the_barrier(call):
+        barrier.wait(5)
+        return call()
+
+    return [Call(lambda call=call: after_the_barrier(call)) for call in calls]
+
+
+@NO_SECRET
+@pytest.mark.parametrize('connects', [0, 2], ids=['reads', 'reads and connects'])
+def test_reads_at_the_same_time_make_one_secret(tmp_path, content, connects):
+    def refused_connect(adm):
+        with pytest.raises(AdmissionError, match='^invalid secret$'):
+            adm.connect(A, 'wrong', '', RELAY)
+
+    two = [Admission(StateDir(tmp_path)), Admission(StateDir(tmp_path))]
+    before = None
+    for round_ in range(20):
+        # Both remember a stamp of another size, which no new secret's file can repeat.
+        place(tmp_path, f'round {round_}\n'.encode())
+        assert [adm.secret for adm in two] == [f'round {round_}'] * 2
+        place(tmp_path, content)
+        calls = at_once([lambda adm=adm: adm.secret for adm in two * (4 - connects)]
+                        + [lambda adm=adm: refused_connect(adm) for adm in two * connects])
+        got = [call.result() for call in calls]
+        made = new_secret_in(tmp_path / 'secret')
+        assert made not in (None, before), round_
+        assert got == [made] * (8 - 2 * connects) + [None] * (2 * connects), round_
+        assert [adm.secret for adm in two] == [made, made], round_
+        before = made
+
+
+@pytest.mark.parametrize('flock', [True, False], ids=['flock', 'no flock'])
+def test_a_read_of_the_secret_waits_for_a_connect_in_another_thread(tmp_path, monkeypatch, flock):
+    (tmp_path / 'secret').write_bytes(b'abc\n')
+    adm = Admission(StateDir(tmp_path))
+    if not flock:
+        monkeypatch.setattr(admission, 'fcntl', None)
+    reads, returned = [], []
+    real = admission._Secret.matches
+
+    def matches(self, offered):
+        if not reads:
+            reads.append(Call(lambda: adm.secret))
+            returned.append(reads[0].returned_within(0.3))
+        return real(self, offered)
+
+    monkeypatch.setattr(admission._Secret, 'matches', matches)
+    assert Call(lambda: adm.connect(A, 'abc', '', RELAY)).result() == 'ack'
+    assert returned == [False] and reads[0].result() == 'abc'
+
+
+@NO_SECRET
+def test_a_read_that_cannot_make_the_secret_leaves_the_lock_free(tmp_path, content):
+    place(tmp_path, content)
+    (tmp_path / 'secret.tmp').mkdir()
+    with pytest.raises(OSError):
+        Call(lambda: Admission(StateDir(tmp_path)).secret).result()
+    assert lock_is_free(tmp_path)
+
+
+def test_a_read_inside_a_revoke_returns_and_the_revoke_keeps_the_lock(tmp_path, monkeypatch):
+    adm = Admission(StateDir(tmp_path))
+    old = adm.secret
+    assert adm.connect(A, old, '', RELAY) == 'ack'
+    seen = []
+    real = admission.write_private
+
+    def write_private(path, text):
+        if path.name == 'secret' and not seen:
+            seen.append((adm.secret, lock_is_free(tmp_path)))
+        real(path, text)
+
+    monkeypatch.setattr(admission, 'write_private', write_private)
+    assert Call(lambda: adm.revoke(A)).result().rotated
+    assert seen == [(old, False)]
+    assert new_secret_in(tmp_path / 'secret') not in (None, old)

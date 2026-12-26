@@ -142,7 +142,7 @@ Everything the bunker remembers sits next to `signer.key`, mode 0600 in a 0700 d
 | `secret` | the generated admission secret; `clients revoke` and `rotate_secret` replace it, and a file that is missing, empty or only whitespace gets a new one |
 | `clients` | admitted client pubkeys, with when and through which relay they came |
 | `pending` | clients waiting for approval, with the permissions they asked for |
-| `admission.lock` | lets the bunker and the `clients` commands take turns changing `clients`, `pending` and `secret` |
+| `admission.lock` | lets the bunker, `url` and the `clients` commands take turns reading `secret` and changing `clients`, `pending` and `secret` |
 | `seen` | ids of recent requests from known clients, each with its client's pubkey, so a restart does not serve them twice |
 | `user.pubkey` | your public key and the card's key UID |
 | `pin.rejected` | one line for each card that refused the PIN: its key UID and where the PIN came from, nothing derived from the PIN; a card's line is removed when its PIN verifies |

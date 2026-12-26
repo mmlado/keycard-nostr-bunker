@@ -277,7 +277,9 @@ class Admission:
 
     @property
     def secret(self) -> str:
-        return self._secret.current()
+        # Locked: a read can make the secret, and must record the stamp of its own file.
+        with self._locks.held():
+            return self._secret.current()
 
     def admitted(self, client: str) -> bool:
         return client in self._authorized or self._clients.get(client) is not None
