@@ -42,7 +42,7 @@ class AdmissionError(Exception):
 
 
 def defer(client: str, perms: Permissions) -> None:
-    """The approver without a terminal: every client waits for `clients approve`."""
+    """The approver where no prompt can be shown: every client waits for `clients approve`."""
     return None
 
 

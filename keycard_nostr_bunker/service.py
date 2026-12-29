@@ -14,6 +14,10 @@ UNIT_NAME = 'keycard-nostr-bunker.service'
 Runner = Callable[..., Any]
 
 
+class PathError(ValueError):
+    """A path that a systemd unit cannot hold."""
+
+
 def unit_dir() -> Path:
     base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
     return base / 'systemd' / 'user'
@@ -43,10 +47,29 @@ def _quote(path: Path) -> str:
     return f'"{text}"'
 
 
+def _refuse_line_break(what: str, path: Path) -> None:
+    text = str(path)
+    if '\n' in text or '\r' in text:
+        raise PathError(f'{what} {text!r} holds a line break, which a systemd unit cannot hold')
+
+
+def _refuse_special_characters(path: Path) -> None:
+    text = str(path)
+    if any(c < ' ' or c in '\x7f"\'\\' for c in text):
+        raise PathError(f'the path of the keycard-nostr-bunker command {text!r} holds a control '
+                        'character, a quote or a backslash, which systemd refuses in the path '
+                        'of a program')
+
+
 def unit_text(exe: Path, config: Path, credential: Path | None) -> str:
+    _refuse_line_break('the config path', config)
     load = ''
     if credential:
+        _refuse_line_break('the path of the stored PIN', credential)
         load = f'LoadCredential={CREDENTIAL}:{str(credential).replace("%", "%%")}\n'
+    _refuse_special_characters(exe)
+    # systemd expands ${NAME} and $$ in an argument, but not in the path of the program.
+    argument = _quote(config).replace('$', '$$')
     return (
         '[Unit]\n'
         'Description=keycard-nostr-bunker NIP-46 remote signer\n'
@@ -54,7 +77,7 @@ def unit_text(exe: Path, config: Path, credential: Path | None) -> str:
         'Wants=network-online.target\n'
         '\n'
         '[Service]\n'
-        f'ExecStart={_quote(exe)} run --config {_quote(config)}\n'
+        f'ExecStart={_quote(exe)} run --config {argument}\n'
         f'{load}'
         'Restart=always\n'
         'RestartSec=5\n'
@@ -70,10 +93,10 @@ def install(config: Path, run: Runner = subprocess.run) -> Path:
     if not config.exists():
         raise FileNotFoundError(f'{config} does not exist')
     credential = stored_pin_file(config)
+    text = unit_text(executable(), config, credential if credential.exists() else None)
     path = unit_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(unit_text(executable(), config,
-                              credential if credential.exists() else None))
+    path.write_text(text)
     _systemctl(run, 'daemon-reload')
     _systemctl(run, 'enable', '--now', UNIT_NAME)
     return path

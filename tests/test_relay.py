@@ -371,6 +371,17 @@ def test_auth_required_is_logged_and_a_second_closed_adds_no_subscription(caplog
     assert delays(caplog, 'subscribing again') == [FAST['resubscribe_min']]
 
 
+def test_a_second_closed_does_not_put_off_a_pending_resubscribe():
+    async def main():
+        async with StandInRelay() as relay, running(relay, resubscribe_max=10.0):
+            await relay.next_message()
+            await relay.send(CLOSED)
+            await relay.send(['CLOSED', 'nip46', 'auth-required: sign in'])
+            assert await relay.next_message() == REQ
+
+    asyncio.run(main())
+
+
 def test_a_resubscribe_due_after_the_connection_was_replaced_sends_nothing():
     async def main():
         async with StandInRelay() as relay, running(relay, resubscribe_min=0.2):
@@ -396,6 +407,100 @@ def test_a_resubscribe_due_while_waiting_to_reconnect_sends_and_logs_nothing(cap
 
     asyncio.run(main())
     assert lines(caplog, 'dropping') == []
+
+
+@pytest.mark.parametrize('end', ['closed', 'cut', 'nested too deep'])
+def test_a_pending_resubscribe_ends_with_its_connection(caplog, end):
+    async def main():
+        async with StandInRelay() as relay, running(relay, resubscribe_min=10.0,
+                                                    reconnect_min=10.0):
+            await relay.next_message()
+            before = asyncio.all_tasks()
+            await relay.send(CLOSED)
+            await relay.wait_for(lambda: logged(caplog, 'closed the subscription'))
+            [resubscribe] = asyncio.all_tasks() - before
+            if end == 'cut':
+                relay.abort()
+            elif end == 'closed':
+                await relay.close()
+            else:
+                # Ends the connection with an error of the bunker's own, a RecursionError.
+                await relay.send('[' * 1000000)
+            await relay.wait_for(resubscribe.done)
+
+    asyncio.run(main())
+
+
+async def closed_on_two_connections(relay, closed=CLOSED):
+    """Have the relay close the subscription on two connections in a row; the time of the second."""
+    await relay.next_message()
+    await relay.send(closed)
+    await relay.close()
+    assert await relay.next_message() == REQ
+    start = time.monotonic()
+    await relay.send(closed)
+    return start
+
+
+def test_a_subscription_closed_on_two_connections_is_requested_again_after_twice_the_delay(caplog):
+    async def main():
+        async with StandInRelay() as relay, running(relay, resubscribe_min=0.2,
+                                                    resubscribe_max=1.0):
+            start = await closed_on_two_connections(relay)
+            assert await relay.next_message() == REQ
+            assert time.monotonic() - start >= 0.4
+            await asyncio.sleep(A_FEW_DELAYS)
+            assert relay.connections == [[REQ], [REQ, REQ]]
+
+    asyncio.run(main())
+    assert delays(caplog, 'subscribing again') == [0.2, 0.4]
+
+
+def test_a_resubscribe_on_the_next_connection_comes_no_later_than_announced(caplog):
+    async def main():
+        async with StandInRelay() as relay, running(relay, resubscribe_min=0.2,
+                                                    resubscribe_max=1.0) as conn:
+            await closed_on_two_connections(relay)
+            await relay.wait_for(lambda: len(logged(caplog, 'closed the subscription')) == 2)
+            # Between the announced 0.4 and twice that; the order holds on a machine that stalls.
+            await asyncio.sleep(0.6)
+            await conn.publish({'id': 'later'})
+            await relay.wait_for(lambda: len(relay.connections[1]) == 3)
+            assert relay.connections == [[REQ], [REQ, REQ, ['EVENT', {'id': 'later'}]]]
+
+    asyncio.run(main())
+
+
+def test_a_third_connection_has_one_resubscribe_of_its_own(caplog):
+    async def main():
+        async with StandInRelay() as relay, running(relay, resubscribe_min=0.05,
+                                                    resubscribe_max=0.5):
+            await closed_on_two_connections(relay)
+            await relay.close()
+            assert await relay.next_message() == REQ
+            start = time.monotonic()
+            for message in (CLOSED, CLOSED, CLOSED, ['EOSE', 'nip46'], CLOSED):
+                await relay.send(message)
+            assert await relay.next_message() == REQ
+            assert time.monotonic() - start >= 0.2
+            await asyncio.sleep(A_FEW_DELAYS)
+            assert relay.connections == [[REQ], [REQ], [REQ, REQ]]
+
+    asyncio.run(main())
+    assert delays(caplog, 'subscribing again') == [0.05, 0.1, 0.2, 0.4, 0.5, 0.05]
+
+
+def test_auth_required_on_the_next_connection_too_waits_the_longest_delay_again(caplog):
+    async def main():
+        async with StandInRelay() as relay, running(relay, resubscribe_max=0.4):
+            start = await closed_on_two_connections(
+                relay, ['CLOSED', 'nip46', 'auth-required: sign in'])
+            assert await relay.next_message() == REQ
+            assert time.monotonic() - start >= 0.4
+            assert relay.connections == [[REQ], [REQ, REQ]]
+
+    asyncio.run(main())
+    assert delays(caplog, 'trying again') == [0.4, 0.4]
 
 
 def test_a_connection_the_relay_ends_is_made_again_after_the_reconnect_delay(caplog):
@@ -583,6 +688,43 @@ def test_stop_leaves_no_resubscribe_waiting(caplog):
                 await relay.send(CLOSED)
                 await relay.wait_for(lambda: logged(caplog, 'closed the subscription'))
             await nothing_left_running(relay)
+
+    asyncio.run(main())
+
+
+def test_stop_after_a_closed_on_two_connections_leaves_no_resubscribe_waiting(caplog):
+    async def main():
+        async with StandInRelay() as relay:
+            async with running(relay, resubscribe_min=10.0, resubscribe_max=40.0):
+                await closed_on_two_connections(relay)
+                await relay.wait_for(lambda: len(logged(caplog, 'closed the subscription')) == 2)
+            await nothing_left_running(relay)
+
+    asyncio.run(main())
+
+
+def test_a_closed_read_during_stop_leaves_no_resubscribe_waiting():
+    async def main():
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def on_request(event, url):
+            held.set()
+            await release.wait()
+
+        async with StandInRelay() as relay:
+            async with running(relay, on_request, resubscribe_min=10.0,
+                               resubscribe_max=40.0) as conn:
+                await relay.next_message()
+                for message in (CLOSED, *events('1'), CLOSED):
+                    await relay.send(message)
+                await asyncio.wait_for(held.wait(), 5)
+                await asyncio.sleep(A_FEW_DELAYS)
+                stopping = asyncio.create_task(conn.stop())
+                # stop() begins, so the second CLOSED is read while it ends the first resubscribe.
+                await asyncio.sleep(0)
+                release.set()
+                await stopping
+                await nothing_left_running(relay)
 
     asyncio.run(main())
 

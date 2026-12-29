@@ -57,5 +57,5 @@ _Avoid_: relay socket, relay client
 ### Operator
 
 **Terminal**:
-Where the person running the bunker deals with it: the PIN prompt and the approval prompt are answered there, and the bunker URL is shown there and never in the logs. Asking needs input from a terminal, showing needs output to one, and setup needs both.
+Where the person running the bunker deals with it: the PIN prompt and the approval prompt are answered there, and the bunker URL is shown there and never in the logs. Asking needs input from a terminal, showing needs output to one, and setup needs both. The approval prompt needs both too, and a bunker that is not in the terminal's background, at the prompt and when it began to serve.
 _Avoid_: console, tty, interactive (that is setup's case only)

@@ -106,6 +106,10 @@ class RelayConn:
                 log.warning('%s: %s', self.url, e)
             finally:
                 self._ws = None
+                # One left pending would keep the next connection from starting its own.
+                if self._resubscribe_task is not None:
+                    self._resubscribe_task.cancel()
+                    self._resubscribe_task = None
             log.info('%s: reconnecting in %.0fs', self.url, delay)
             await asyncio.sleep(delay)
             delay = min(delay * 2, self._reconnect_max)

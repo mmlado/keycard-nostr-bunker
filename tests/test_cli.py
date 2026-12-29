@@ -20,6 +20,7 @@ from keycard_nostr_bunker.admission import Admission, AdmissionError, defer
 from keycard_nostr_bunker.cli import build_parser, main
 from keycard_nostr_bunker.configure import SetupCancelled
 from keycard_nostr_bunker.identity import Identity, identities
+from keycard_nostr_bunker.service import install as real_install
 from keycard_nostr_bunker.state import StateDir
 from keycard_nostr_bunker.signer import SoftwareSigner
 from keycard_nostr_bunker.terminal import Terminal
@@ -752,6 +753,45 @@ def test_service_install_with_a_private_stored_pin(tmp_path, installs):
     (tmp_path / 'pin').chmod(0o600)
     assert main(['service', 'install', *c]) == 0
     assert installs == [tmp_path / 'config.toml']
+
+
+def test_service_install_reports_a_path_the_unit_cannot_hold(tmp_path, installs, monkeypatch,
+                                                             caplog):
+    monkeypatch.setattr(cli.service, 'install', real_install)
+    monkeypatch.setattr(cli.service, 'executable', lambda: Path('/opt/bin/keycard-nostr-bunker'))
+    path = tmp_path / 'a\nb' / 'config.toml'
+    path.parent.mkdir()
+    path.write_text(f'[signer]\nkey_file = "{tmp_path}/signer.key"\n[keycard]\npin = "123456"\n')
+    path.chmod(0o600)
+    assert main(['service', 'install', '-c', str(path)]) == 1
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ('ERROR', f'Service install failed: the config path {str(path)!r} holds a line break, '
+                  'which a systemd unit cannot hold')]
+    assert not (tmp_path / 'xdg').exists()
+
+
+@pytest.mark.parametrize('error', [
+    FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), 'systemctl'),
+    subprocess.CalledProcessError(1, ['systemctl', '--user', 'daemon-reload'])])
+def test_service_install_reports_a_systemctl_that_is_missing_or_fails(tmp_path, installs,
+                                                                      monkeypatch, caplog, error):
+    def failing(path):
+        raise error
+
+    monkeypatch.setattr(cli.service, 'install', failing)
+    assert main(['service', 'install', *config(tmp_path, '[keycard]\npin = "123456"\n')]) == 1
+    assert [(r.levelname, r.getMessage(), r.exc_info) for r in caplog.records] == [
+        ('ERROR', f'Service install failed: {error}', None)]
+
+
+def test_an_unexpected_value_error_from_service_install_keeps_its_traceback(tmp_path, installs,
+                                                                            monkeypatch):
+    def broken(path):
+        raise ValueError('broken')
+
+    monkeypatch.setattr(cli.service, 'install', broken)
+    with pytest.raises(ValueError, match='broken'):
+        main(['service', 'install', *config(tmp_path, '[keycard]\npin = "123456"\n')])
 
 
 def test_a_start_without_a_pin_source_stops_before_the_relays(tmp_path, monkeypatch, caplog):

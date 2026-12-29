@@ -1,15 +1,20 @@
 """The run loop with in-memory relays: approver choice and secret rotation."""
 
 import asyncio
+import errno
 import functools
+import io
 import itertools
 import logging
+import os
 import re
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from relays import FakeRelay, StandInRelay
-from terminals import Keyboard, Screen, approving, headless
+from terminals import Keyboard, Screen, approving, headless, in_a_job
 from test_admission import Call, held_elsewhere, new_secret_in, root_ignores_modes
 from test_state import files, refusal, unreadable_state
 
@@ -24,6 +29,7 @@ from keycard_nostr_bunker.terminal import Terminal
 
 USER = SoftwareSigner((3).to_bytes(32, 'big'))
 CLIENT = SoftwareSigner((2).to_bytes(32, 'big'))
+WAITS = {'id': 'connect', 'result': '', 'error': 'pending approval'}
 
 
 def config(tmp_path, **connection):
@@ -188,7 +194,8 @@ def test_with_approval_turned_off_a_waiting_client_needs_a_current_url(tmp_path,
 
 
 @pytest.mark.parametrize('stdin,stdout,how', [
-    (True, False, 'a prompt here'),
+    (True, True, 'a prompt here'),
+    (True, False, 'keycard-nostr-bunker clients approve <pubkey>'),
     (False, True, 'keycard-nostr-bunker clients approve <pubkey>'),
 ])
 def test_the_log_says_how_new_clients_are_approved(tmp_path, caplog, stdin, stdout, how):
@@ -199,7 +206,7 @@ def test_the_log_says_how_new_clients_are_approved(tmp_path, caplog, stdin, stdo
 
 
 def test_in_a_terminal_the_prompt_decides(tmp_path):
-    terminal, screen = approving(tty=False)
+    terminal, screen = approving()
     cfg = config(tmp_path, approve_clients=True)
     secret = open_admission(cfg).secret
     transport, (a, b) = serve(
@@ -207,6 +214,112 @@ def test_in_a_terminal_the_prompt_decides(tmp_path):
         terminal=terminal)
     assert answer(transport, b.published)['result'] == 'ack'
     assert screen.getvalue().count(' asks to connect.\nIt requests: sign_event:1\n') == 1
+
+
+def run_as_a_job(job, state, start):
+    """A bunker started in the foreground or not; it is in the background when a client connects."""
+    getattr(job, start)()
+    log = io.StringIO()
+    logging.basicConfig(stream=log, level=logging.INFO, format='%(message)s')
+    cfg = config(Path(state), approve_clients=True)
+    secret = open_admission(cfg).secret
+
+    def connect_in_the_background(transport):
+        job.background()
+        return request(transport, 'connect', [transport.pubkey.hex(), secret])
+
+    transport, (a, b) = serve(cfg, [connect_in_the_background], terminal=Terminal(job, job.out))
+    print('END', file=job.out, flush=True)
+    return {'log': log.getvalue().splitlines(), 'reply': answer(transport, b.published),
+            'pending': [r.pubkey for r in open_admission(cfg).pending()],
+            'shown': job.shown('END\n')}
+
+
+@pytest.mark.parametrize('start,how', [
+    ('foreground', 'a prompt here'),
+    ('background', 'keycard-nostr-bunker clients approve <pubkey>'),
+], ids=['moved there', 'started there'])
+def test_a_client_that_connects_to_a_bunker_in_the_background_waits(tmp_path, start, how):
+    client = CLIENT.pubkey.hex()
+    seen = in_a_job(run_as_a_job, str(tmp_path), start)
+    assert f'New clients need approval: {how}' in seen['log']
+    assert [line for line in seen['log'] if client in line] == [
+        f'client {client} waits for approval: keycard-nostr-bunker clients approve {client}']
+    assert seen['reply'] == WAITS and seen['pending'] == [client]
+    assert 'bunker://' in seen['shown'] and 'asks to connect' not in seen['shown']
+
+
+def connect_after_the_hang_up(tmp_path, **connection):
+    """The reply to a connect that comes once the terminal of a running bunker has hung up."""
+    keyboard = Keyboard(pty=True)
+    out = open(keyboard.fileno(), 'w', closefd=False)
+    cfg = config(tmp_path, rotate_secret=True, **connection)
+    secret = open_admission(cfg).secret
+
+    def connect(transport):
+        keyboard.hang_up()
+        return request(transport, 'connect', [transport.pubkey.hex(), secret])
+
+    transport, (a, b) = serve(cfg, [connect], terminal=Terminal(keyboard, out, timeout=5))
+    with pytest.raises(OSError):
+        out.close()
+    return answer(transport, b.published), open_admission(cfg)
+
+
+def test_a_client_that_connects_after_the_terminal_hung_up_waits(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
+    reply, admission = connect_after_the_hang_up(tmp_path, approve_clients=True)
+    client = CLIENT.pubkey.hex()
+    assert reply == WAITS
+    assert [r.pubkey for r in admission.pending()] == [client] and not admission.admitted(client)
+    assert (f'The approval prompt for client {client} failed: '
+            f'[Errno {errno.EIO}] {os.strerror(errno.EIO)}' in caplog.messages)
+    assert ('Secret rotated; run "keycard-nostr-bunker url" to show the bunker URL'
+            in caplog.messages)
+
+
+def test_without_approval_a_client_that_connects_after_the_terminal_hung_up_is_admitted(
+        tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
+    reply, admission = connect_after_the_hang_up(tmp_path)
+    assert reply['result'] == 'ack' and admission.admitted(CLIENT.pubkey.hex())
+    assert ('Secret rotated; run "keycard-nostr-bunker url" to show the bunker URL'
+            in caplog.messages)
+
+
+def test_without_stdin_new_clients_wait(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
+    monkeypatch.setattr(sys, 'stdin', None)
+    cfg = config(tmp_path, approve_clients=True)
+    secret = open_admission(cfg).secret
+    transport, (a, b) = serve(cfg, [lambda t: request(t, 'connect', [t.pubkey.hex(), secret])],
+                              terminal=Terminal(stdout=Screen()))
+    assert ('New clients need approval: keycard-nostr-bunker clients approve <pubkey>'
+            in caplog.messages)
+    assert answer(transport, b.published) == WAITS
+    assert [r.pubkey for r in open_admission(cfg).pending()] == [CLIENT.pubkey.hex()]
+
+
+def test_without_stdout_the_log_says_how_to_show_the_url(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
+    monkeypatch.setattr(sys, 'stdout', None)
+    serve(config(tmp_path), [], terminal=Terminal(Keyboard()))
+    assert ('Bunker ready; run "keycard-nostr-bunker url" to show the bunker URL'
+            in caplog.messages)
+
+
+def test_the_relays_are_stopped_when_a_url_cannot_be_read(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger='keycard_nostr_bunker')
+    cfg = config(tmp_path)
+    identity = Identity(cfg)
+    identity.make_bunker_key()
+    identity.state.admission_lock.mkdir()
+    relays = []
+    with pytest.raises(IsADirectoryError):
+        asyncio.run(run(cfg, [(identity, USER)], headless(), FakeRelay.factory(relays),
+                        asyncio.Event()))
+    assert [(relay.started, relay.stopped) for relay in relays] == [(True, True)] * 2
+    assert caplog.messages[-1] == 'Shutting down'
 
 
 without_a_secret = pytest.mark.parametrize('rest', [[], [None], ['']],
@@ -459,7 +572,7 @@ def test_a_fixed_secret_is_the_default_identity_s_only(tmp_path):
 
 
 def test_the_prompt_names_the_identity_when_there_are_several(tmp_path):
-    terminal, screen = approving(tty=False)
+    terminal, screen = approving()
     cfg = with_agent(config(tmp_path, approve_clients=True))
     keys, (a, b) = serve_identities(cfg, [connect('default', cfg), connect('agent', cfg)],
                                     terminal=terminal)
