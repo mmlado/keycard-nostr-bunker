@@ -4,13 +4,15 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from terminals import Keyboard, Screen, headless
-from test_admission import (Call, held_elsewhere, new_secret_in, root_ignores_modes,
-                            secret_files)
+from test_admission import (DAMAGED, FIRST, GOOD, LAST, RELAY, TWO, A, B, C, Call, held_elsewhere,
+                            new_secret_in, root_ignores_modes, secret_files, three_records,
+                            utf8_only)
 from test_config import NOT_TOML, writable, writable_file, writable_link
 from test_configure import answers
 from test_state import files, refusal, unreadable_state
@@ -102,6 +104,131 @@ def test_approve_refuses_a_client_that_never_asked(tmp_path, capsys):
     assert 'is not waiting for approval' in capsys.readouterr().out
     assert main(['clients', 'list', *c]) == 0
     assert capsys.readouterr().out.strip() == 'No admitted clients'
+
+
+def listed(emitted):
+    """The rows a listing printed, and whatever else came with them."""
+    records, warnings, (out, err) = emitted()
+    return out.splitlines(), (records, warnings, err)
+
+
+def row_of(record):
+    """The row of a record that asked for no permissions."""
+    when = ('unknown time' if record.since is None
+            else time.strftime('%Y-%m-%d %H:%M', time.localtime(record.since)))
+    via = f'  via {record.via}' if record.via else ''
+    return f'{record.pubkey}  {when}{via}  requested: nothing listed'
+
+
+def take_one_out(state, emitted, name, middle):
+    """List three records, revoke the first or approve the third of them, and list again."""
+    listing, *command = (['list', 'revoke', A] if name == 'clients'
+                         else ['pending', 'approve', C])
+    state.mkdir(mode=0o700)
+    c = config(state)
+    three_records(state / name, middle)
+    emitted()
+    assert main(['clients', listing, *c]) == 0
+    before, quiet = listed(emitted)
+    assert (state / name).read_bytes() == FIRST + middle + b'\n' + LAST
+    assert main(['clients', *command, *c]) == 0
+    done = emitted()
+    left = (state / name).read_bytes()
+    assert main(['clients', listing, *c]) == 0
+    after, still_quiet = listed(emitted)
+    return before, left, after, (quiet, done, still_quiet)
+
+
+@utf8_only
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_a_damaged_line_of_clients_is_listed_and_written_back(tmp_path, emitted, case):
+    usual, _, _, usual_rest = take_one_out(tmp_path / 'good', emitted, 'clients', GOOD)
+    before, left, after, rest = take_one_out(tmp_path / 'damaged', emitted, 'clients', case.raw)
+    assert before == [usual[0], row_of(case), usual[2]]
+    assert left == case.written.encode() + b'\n' + LAST
+    assert after == before[1:]
+    assert rest == usual_rest and usual_rest[1][2][0].startswith(f'Revoked {A}\n')
+
+
+@utf8_only
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_a_damaged_line_of_pending_is_listed_and_written_back(tmp_path, emitted, case):
+    usual, _, _, usual_rest = take_one_out(tmp_path / 'good', emitted, 'pending', GOOD)
+    before, left, after, rest = take_one_out(tmp_path / 'damaged', emitted, 'pending', case.raw)
+    assert before == [usual[0], row_of(case), usual[2]]
+    assert left == FIRST + case.written.encode() + b'\n'
+    assert after == before[:2]
+    logged, _, (out, _) = usual_rest[1]
+    assert rest == usual_rest and logged and out == f'Approved {C}, requested: nothing listed\n'
+
+
+def second_row(state, emitted, name, middle):
+    """The second row of a listing whose rest is the same as with the good line."""
+    def listing(line):
+        three_records(state / name, line)
+        emitted()
+        assert main(['clients', 'list' if name == 'clients' else 'pending', *config(state)]) == 0
+        return listed(emitted)
+
+    (first, _, third), quiet = listing(GOOD)
+    rows, rest = listing(middle)
+    assert (rows[0], rows[2:], rest) == (first, [third], quiet)
+    return rows[1]
+
+
+either_file = pytest.mark.parametrize('name', ['clients', 'pending'])
+
+
+@utf8_only
+@either_file
+@pytest.mark.parametrize('case,row', [
+    ('superscript two', f'{B}  unknown time  via {TWO}  requested: nothing listed'),
+    ('the bytes 0xff 0xfe', r'\xff\xfe  unknown time  requested: nothing listed')])
+def test_the_row_of_a_damaged_line(tmp_path, emitted, name, case, row):
+    assert second_row(tmp_path, emitted, name, DAMAGED[case].raw) == row
+
+
+@either_file
+@pytest.mark.parametrize('since', [67768000000000000, 7 * 10 ** 16, 10 ** 18, 2 ** 63])
+def test_a_time_that_cannot_be_shown_is_listed_as_unknown(tmp_path, emitted, name, since):
+    row = second_row(tmp_path, emitted, name, f'{B} {since} {RELAY}'.encode())
+    assert row == f'{B}  unknown time  via {RELAY}  requested: nothing listed'
+
+
+@either_file
+def test_a_time_that_cannot_be_shown_leaves_the_rest_of_its_row(tmp_path, emitted, name):
+    row = second_row(tmp_path, emitted, name, f"{B} {'9' * 20} {RELAY} perms=ping".encode())
+    assert row == f'{B}  unknown time  via {RELAY}  requested: ping'
+
+
+@either_file
+@pytest.mark.parametrize('since', [0, 10 ** 12, 6 * 10 ** 16])
+def test_a_time_that_can_be_shown_is_listed_as_a_date(tmp_path, emitted, name, since):
+    date = time.strftime('%Y-%m-%d %H:%M', time.localtime(since))
+    row = second_row(tmp_path, emitted, name, f'{B} {since} {RELAY}'.encode())
+    assert row == f'{B}  {date}  via {RELAY}  requested: nothing listed'
+
+
+@pytest.fixture
+def time_zone(monkeypatch):
+    def use(zone):
+        monkeypatch.setenv('TZ', zone)
+        time.tzset()
+    yield use
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize('zone,since,shown', [
+    ('<+01>-1', 67767976233532799, 'unknown time'),
+    ('<-01>+1', 67767976233532799, '2147483647-12-31 22:59'),
+    ('<+10>-10<+11>,M10.1.0,M4.1.0/3', 67767976233495000, 'unknown time'),
+    ('<+01>-1<+02>,M3.5.0,M10.5.0/3', 67767976233529199, '2147483647-12-31 23:59')])
+def test_the_last_time_that_can_be_shown_goes_by_the_time_zone(
+        tmp_path, emitted, time_zone, zone, since, shown):
+    time_zone(zone)
+    row = second_row(tmp_path, emitted, 'clients', f'{B} {since} {RELAY}'.encode())
+    assert row == f'{B}  {shown}  via {RELAY}  requested: nothing listed'
 
 
 @pytest.mark.parametrize('stream', ['stdin', 'stdout'])

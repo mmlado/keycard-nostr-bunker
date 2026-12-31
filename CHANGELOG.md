@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A line of `clients` or `pending` is read like any other line when the first token of digits after its pubkey is one that Python's `int()` refuses, such as `²` or, under Python's default limit, a number of more than 4300 digits, or when it holds a byte that does not decode as text, such as 0xff in UTF-8. Such a token is read like a word: it is the relay where the line has none before it, and is ignored otherwise. Such a byte is read as its escape, such as `\xff`. When the file is written again, the escape is written instead of the byte, and an ignored word is left out, as from any other line. Before, reading such a line ended `run`, `clients list`, `clients pending`, `clients approve` and `clients revoke` in a traceback; a `clients revoke` of a client in `clients` that ended on such a line in the same identity's `pending` had already removed the client, and did not rotate the secret. A bunker that was running when the line got into the file gave no reply to later requests for that file's identity: with the line in `clients`, from any client that the config does not admit, and with the line in `pending`, from any client that is not admitted, a `connect` included (#83)
+- `clients list` and `clients pending` show `unknown time` for a time that cannot be shown as a date, such as one past the year 2147483647. Before, they ended in a traceback (#83)
+
 ## [0.3.0] - 2026-12-30
 
 ### Security

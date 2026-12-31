@@ -128,11 +128,19 @@ def uninstall_service() -> int:
     return 0
 
 
+def _when(since: int | None) -> str:
+    if since is None:
+        return 'unknown time'
+    try:
+        return time.strftime('%Y-%m-%d %H:%M', time.localtime(since))
+    except (OverflowError, OSError):
+        return 'unknown time'
+
+
 def _row(record: ClientRecord) -> str:
     if record.via == CONFIG:
         return f'{record.pubkey}  from the config'
-    when = (time.strftime('%Y-%m-%d %H:%M', time.localtime(record.since))
-            if record.since is not None else 'unknown time')
+    when = _when(record.since)
     via = f'  via {record.via}' if record.via else ''
     return f'{record.pubkey}  {when}{via}  requested: {record.perms.describe()}'
 

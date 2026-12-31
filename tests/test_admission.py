@@ -9,13 +9,16 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import threading
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
+from terminals import child_env
 
 from keycard_nostr_bunker import admission
 from keycard_nostr_bunker.admission import (CONFIG, PENDING_LIMIT, Admission, AdmissionError,
@@ -82,6 +85,169 @@ def test_record_round_trip(line, since, via, items):
 
 def test_blank_record_line():
     assert ClientRecord.parse('   ') is None
+
+
+STAMP = 1700000001
+DIGITS = '9' * 4301
+# str.isdigit takes these and int() refuses them.
+TWO, CIRCLED = '\u00b2', '\u2460'
+ARABIC_INDIC = '\u0661\u0667' + '\u0660' * 7 + '\u0661'
+FULL_WIDTH = '\uff11\uff17' + '\uff10' * 7 + '\uff11'
+
+
+class Damaged(NamedTuple):
+    """A line of `clients` or `pending`, the record it gives and the line written back."""
+
+    raw: bytes
+    pubkey: str
+    since: int | None
+    via: str
+    written: str
+
+
+REFUSED = {
+    'superscript two': Damaged(f'{B} {TWO}'.encode(), B, None, TWO, f'{B} {TWO}'),
+    '1 and superscript two before a relay':
+        Damaged(f'{B} 1{TWO} {RELAY}'.encode(), B, None, f'1{TWO}', f'{B} 1{TWO}'),
+    'a circled one': Damaged(f'{B} {CIRCLED}'.encode(), B, None, CIRCLED, f'{B} {CIRCLED}'),
+    'superscript two after a relay':
+        Damaged(f'{B} {RELAY} {TWO}'.encode(), B, None, RELAY, f'{B} {RELAY}'),
+    '4301 digits': Damaged(f'{B} {DIGITS}'.encode(), B, None, DIGITS, f'{B} {DIGITS}'),
+    'superscript two before a time':
+        Damaged(f'{B} {TWO} {STAMP}'.encode(), B, STAMP, TWO, f'{B} {STAMP} {TWO}'),
+}
+NOT_TEXT = {
+    'a byte 0xff after the relay':
+        Damaged(f'{B} {STAMP} {RELAY}'.encode() + b'\xff', B, STAMP, RELAY + r'\xff',
+                f'{B} {STAMP} {RELAY}' + r'\xff'),
+    'the bytes 0xff 0xfe': Damaged(b'\xff\xfe', r'\xff\xfe', None, '', r'\xff\xfe'),
+}
+DAMAGED = {**REFUSED, **NOT_TEXT}
+FIRST = f'{A} 1700000000 {RELAY} perms=sign_event:1\n'.encode()
+GOOD = f'{B} {STAMP} {RELAY}'.encode()
+LAST = f'{C} 1700000002 {RELAY}\n'.encode()
+
+
+def three_records(path, middle):
+    path.write_bytes(FIRST + middle + b'\n' + LAST)
+
+
+def fields(record):
+    return record.pubkey, record.since, record.via
+
+
+@pytest.mark.parametrize('case', REFUSED.values(), ids=list(REFUSED))
+def test_digits_that_int_refuses_are_read_like_a_token_that_is_no_number(case):
+    assert fields(ClientRecord.parse(case.raw.decode())) == (case.pubkey, case.since, case.via)
+
+
+def test_the_time_goes_by_the_digit_limit_in_force():
+    sys.set_int_max_str_digits(640)
+    assert fields(ClientRecord.parse(f"{B} {'9' * 641}")) == (B, None, '9' * 641)
+    sys.set_int_max_str_digits(0)
+    assert fields(ClientRecord.parse(f'{B} {STAMP} {RELAY}')) == (B, STAMP, RELAY)
+    assert fields(ClientRecord.parse(f'{B} {DIGITS}')) == (B, 10 ** 4301 - 1, '')
+
+
+@pytest.mark.parametrize('line,since,via', [
+    pytest.param(f'{B} {ARABIC_INDIC}', STAMP, '', id='Arabic-Indic digits'),
+    pytest.param(f'{B} {FULL_WIDTH}', STAMP, '', id='full-width digits'),
+    pytest.param(f"{B} {'9' * 20} {RELAY}", 10 ** 20 - 1, RELAY, id='20 nines'),
+    pytest.param(f"{B} {'9' * 4300}", 10 ** 4300 - 1, '', id='4300 nines'),
+    pytest.param(f'{B} {STAMP} {TWO}', STAMP, TWO, id='superscript two after the time'),
+    pytest.param(f'{B} {STAMP} {DIGITS}', STAMP, DIGITS, id='4301 digits after the time'),
+    pytest.param(f'{B} {STAMP} {RELAY} {TWO}', STAMP, RELAY,
+                 id='superscript two after the time and a relay'),
+    pytest.param(f'{B} {TWO} {CIRCLED}', None, TWO, id='superscript two and a circled one'),
+    pytest.param(f"{B} {'0' * 4300}1", None, '0' * 4300 + '1', id='4300 zeros and a one'),
+    pytest.param(f'{B} -1 {RELAY}', None, '-1', id='-1'),
+    pytest.param(f'{B} +5 {RELAY}', None, '+5', id='+5'),
+    pytest.param(f'{B} 1_000 {RELAY}', None, '1_000', id='1_000'),
+])
+def test_the_time_is_the_first_token_of_digits_that_int_reads(line, since, via):
+    assert fields(ClientRecord.parse(line)) == (B, since, via)
+
+
+@pytest.mark.parametrize('pubkey', ['word', B.upper()])
+def test_the_first_token_is_the_pubkey_as_written(pubkey):
+    assert fields(ClientRecord.parse(f'{pubkey} {STAMP} {RELAY}')) == (pubkey, STAMP, RELAY)
+
+
+@utf8_only
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('case', NOT_TEXT.values(), ids=list(NOT_TEXT))
+def test_a_byte_that_is_not_text_is_read_as_its_escape(tmp_path, name, case):
+    three_records(tmp_path / name, case.raw)
+    adm = Admission(StateDir(tmp_path))
+    records = adm.clients() if name == 'clients' else adm.pending()
+    assert [fields(record) for record in records] == [
+        (A, 1700000000, RELAY), (case.pubkey, case.since, case.via), (C, 1700000002, RELAY)]
+
+
+@utf8_only
+def test_text_beside_a_byte_that_is_not_text_is_kept(tmp_path):
+    relay = 'wss://\u00e9.example'
+    (tmp_path / 'clients').write_bytes(
+        f'{A} {STAMP} {relay}\n{B} {STAMP} {relay}'.encode() + b'\xff\n')
+    assert [record.via for record in Admission(StateDir(tmp_path)).clients()] == [
+        relay, relay + r'\xff']
+
+
+@utf8_only
+@pytest.mark.parametrize('raw,pubkey', [
+    pytest.param(B.encode() + b'\xff', B + r'\xff', id='a byte 0xff after a pubkey'),
+    pytest.param(B.encode() + b'\0', B + '\0', id='NUL after a pubkey'),
+    pytest.param(f'\ufeff{B}'.encode(), f'\ufeff{B}', id='a byte order mark before a pubkey')])
+def test_a_first_token_with_more_than_a_pubkey_admits_nobody(tmp_path, raw, pubkey):
+    (tmp_path / 'clients').write_bytes(raw + f' {STAMP} {RELAY}\n'.encode())
+    adm = Admission(StateDir(tmp_path))
+    assert [record.pubkey for record in adm.clients()] == [pubkey] and not adm.admitted(B)
+
+
+def test_a_later_line_of_a_pubkey_replaces_an_earlier_one(tmp_path):
+    (tmp_path / 'clients').write_text(f'{A} {STAMP} {RELAY}\n{B} {STAMP}\n{A}\n')
+    assert [fields(record) for record in Admission(StateDir(tmp_path)).clients()] == [
+        (A, None, ''), (B, STAMP, '')]
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+def test_a_record_file_that_cannot_be_read_is_not_taken_for_empty(tmp_path, name):
+    (tmp_path / name).mkdir()
+    adm = Admission(StateDir(tmp_path))
+    with pytest.raises(IsADirectoryError):
+        adm.clients() if name == 'clients' else adm.pending()
+
+
+@utf8_only
+def test_a_damaged_line_keeps_its_permissions(tmp_path):
+    three_records(tmp_path / 'clients', f'{B} {TWO} perms=ping,x'.encode() + b'\xff')
+    [_, damaged, _] = Admission(StateDir(tmp_path)).clients()
+    assert damaged.perms.items == {'ping', r'x\xff'}
+
+
+RELAYS_OF_CLIENTS = """
+import sys
+from pathlib import Path
+from keycard_nostr_bunker.admission import Admission
+from keycard_nostr_bunker.state import StateDir
+print([ascii(record.via) for record in Admission(StateDir(Path(sys.argv[1]))).clients()])
+"""
+
+
+@pytest.mark.parametrize('flag,relay', [('utf8=0', r'wss://\xc3\xa9.example'),
+                                        ('utf8', 'wss://\u00e9.example')])
+def test_record_files_are_read_in_the_default_encoding_of_read_text(tmp_path, flag, relay):
+    (tmp_path / 'clients').write_bytes(f'{B} {STAMP} wss://\u00e9.example\n'.encode())
+    child = subprocess.run(
+        [sys.executable, '-X', flag, '-c', RELAYS_OF_CLIENTS, str(tmp_path)],
+        env={**child_env(), 'LC_ALL': 'C'}, capture_output=True, text=True, timeout=30)
+    assert child.stdout.strip() == str([ascii(relay)]), child.stderr[-300:]
+
+
+def test_a_vertical_tab_ends_a_record_line(tmp_path):
+    (tmp_path / 'clients').write_bytes(FIRST.rstrip(b'\n') + b'\x0b' + LAST)
+    assert [fields(record) for record in Admission(StateDir(tmp_path)).clients()] == [
+        (A, 1700000000, RELAY), (C, 1700000002, RELAY)]
 
 
 # the secret
@@ -299,6 +465,18 @@ def test_admitted_clients_survive_a_restart(tmp_path):
     assert second.clients()[0].perms.items == frozenset({'sign_event:1'})
 
 
+@utf8_only
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_a_connect_writes_a_damaged_line_back(tmp_path, emitted, case):
+    three_records(tmp_path / 'clients', case.raw)
+    adm = Admission(StateDir(tmp_path), secret=SECRET, now=lambda: STAMP)
+    assert adm.connect('d' * 64, SECRET, '', RELAY) == 'ack'
+    [(_, level, _)], *rest = emitted()
+    assert level == 'INFO' and rest == [[], ('', '')]
+    assert (tmp_path / 'clients').read_bytes() == (
+        FIRST + case.written.encode() + b'\n' + LAST + f"{'d' * 64} {STAMP} {RELAY}\n".encode())
+
+
 # requested permissions
 
 def test_requested_permissions_are_kept_as_first_sent():
@@ -400,6 +578,16 @@ def test_without_an_approver_a_parked_client_can_still_be_approved(tmp_path):
     assert bunker.connect(A, 'wrong', '', RELAY) == 'ack'
 
 
+@utf8_only
+def test_the_client_of_a_damaged_line_waits_is_approved_and_is_revoked(tmp_path):
+    adm = Admission(StateDir(tmp_path), secret=SECRET, approver=defer, now=lambda: STAMP)
+    three_records(tmp_path / 'pending', f'{B} {TWO}'.encode())
+    refused('pending approval', adm.connect, B, '', '', RELAY)
+    assert fields(adm.approve(B)) == (B, STAMP, TWO)
+    three_records(tmp_path / 'clients', f'{B} {TWO}'.encode())
+    assert adm.revoke(B).removed
+
+
 def test_approve_refuses_anything_not_waiting(tmp_path):
     adm = Admission(StateDir(tmp_path))
     refused('is not waiting for approval', adm.approve, A)
@@ -418,6 +606,16 @@ def test_a_client_pushed_out_of_pending_cannot_be_approved_unrestricted(tmp_path
     assert first not in {r.pubkey for r in bunker.pending()}
     refused('is not waiting for approval', Admission(StateDir(tmp_path)).approve, first)
     assert not bunker.admitted(first)
+
+
+@utf8_only
+def test_a_damaged_line_is_pushed_out_of_pending_in_its_turn(tmp_path):
+    keys = [f'{n:064x}' for n in range(PENDING_LIMIT)]
+    (tmp_path / 'pending').write_text(''.join(
+        f'{key} {TWO if key == keys[1] else STAMP}\n' for key in keys))
+    adm = Admission(StateDir(tmp_path), secret=SECRET, approver=defer)
+    refused('pending approval', adm.connect, A, SECRET, '', RELAY)
+    assert [record.pubkey for record in adm.pending()] == [*keys[1:], A]
 
 
 def test_a_busy_or_deferring_approver_keeps_the_client_pending():
