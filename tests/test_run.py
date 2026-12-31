@@ -15,7 +15,8 @@ from types import SimpleNamespace
 import pytest
 from relays import FakeRelay, StandInRelay
 from terminals import Keyboard, Screen, approving, headless, in_a_job
-from test_admission import Call, held_elsewhere, new_secret_in, root_ignores_modes
+from test_admission import (DAMAGED, GOOD, Call, held_elsewhere, new_secret_in,
+                            root_ignores_modes, three_records, utf8_only)
 from test_state import files, refusal, unreadable_state
 
 from keycard_nostr_bunker import cli, envelope
@@ -320,6 +321,38 @@ def test_the_relays_are_stopped_when_a_url_cannot_be_read(tmp_path, caplog):
                         asyncio.Event()))
     assert [(relay.started, relay.stopped) for relay in relays] == [(True, True)] * 2
     assert caplog.messages[-1] == 'Shutting down'
+
+
+def started(tmp_path, emitted, name, middle, approve):
+    """What a starting bunker emits with three records in `clients` or `pending`."""
+    cfg = config(tmp_path, approve_clients=approve)
+    three_records(tmp_path / name, middle)
+    emitted()
+    serve(cfg, [])
+    return emitted()
+
+
+approval = pytest.mark.parametrize('approve', [False, True], ids=['approval off', 'approval on'])
+
+
+@utf8_only
+@approval
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_the_bunker_starts_on_a_damaged_line_of_clients(tmp_path, emitted, case, approve):
+    usual = started(tmp_path, emitted, 'clients', GOOD, approve)
+    assert ('keycard_nostr_bunker', 'INFO', 'Admitted clients: 3') in usual[0]
+    assert started(tmp_path, emitted, 'clients', case.raw, approve) == usual
+
+
+@utf8_only
+@approval
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_the_bunker_starts_on_a_damaged_line_of_pending(tmp_path, emitted, case, approve):
+    usual = started(tmp_path, emitted, 'pending', GOOD, approve)
+    warned = any(level == 'WARNING' and message.startswith('Clients waiting for approval: 3')
+                 for _, level, message in usual[0])
+    assert warned is not approve
+    assert started(tmp_path, emitted, 'pending', case.raw, approve) == usual
 
 
 without_a_secret = pytest.mark.parametrize('rest', [[], [None], ['']],

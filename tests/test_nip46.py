@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import time
 
@@ -12,6 +13,8 @@ from keycard_nostr_bunker.envelope import KIND
 from keycard_nostr_bunker.nip46 import Bunker, Router
 from keycard_nostr_bunker.replay import WINDOW, ReplayWindow
 from keycard_nostr_bunker.signer import SignerUnavailable, SoftwareSigner
+from keycard_nostr_bunker.state import StateDir
+from test_admission import DAMAGED, TWO, utf8_only
 from test_replay import BEYOND_FLOAT
 
 TRANSPORT = SoftwareSigner((1).to_bytes(32, 'big'))
@@ -656,3 +659,53 @@ def test_two_bunkers_with_one_bunker_key_are_refused():
     with pytest.raises(ValueError, match='same bunker key'):
         Router([Bunker(TRANSPORT, USER, ALL, admission, replay),
                 Bunker(TRANSPORT, AGENT, ALL, admission, replay)])
+
+
+def admitted_through_connect(tmp_path):
+    """A bunker on a state directory, with CLIENT in its `clients` file."""
+    admission = Admission(StateDir(tmp_path))
+    b = Bunker(TRANSPORT, USER, ALL, admission, None)
+    assert call('connect', [TRANSPORT.pubkey.hex(), admission.secret], b)['result'] == 'ack'
+    return b
+
+
+def ping(b, client=CLIENT):
+    reply = b.handle(request('ping', [], client=client), 'wss://test')
+    assert reply is not None
+    return decrypt_reply(reply, client=client)
+
+
+def replace(path, content):
+    # Renamed into place: a new inode makes the bunker read the file again in the same tick.
+    new = path.with_name('edited')
+    new.write_bytes(content)
+    os.replace(new, path)
+
+
+@utf8_only
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_a_damaged_line_put_into_clients_changes_nothing_for_a_served_client(
+        tmp_path, emitted, case):
+    b = admitted_through_connect(tmp_path)
+    emitted()
+    assert ping(b)['result'] == 'pong'
+    usual = emitted()
+    clients = StateDir(tmp_path).clients
+    replace(clients, clients.read_bytes() + case.raw + b'\n')
+    assert ping(b)['result'] == 'pong'
+    assert emitted() == usual and usual[0]
+
+
+@utf8_only
+def test_a_client_is_served_when_its_own_line_holds_digits_that_int_refuses(tmp_path):
+    b = admitted_through_connect(tmp_path)
+    replace(StateDir(tmp_path).clients, f'{CLIENT.pubkey.hex()} {TWO}\n'.encode())
+    assert ping(b)['result'] == 'pong'
+
+
+@utf8_only
+@pytest.mark.parametrize('case', DAMAGED.values(), ids=list(DAMAGED))
+def test_a_damaged_line_put_into_pending_leaves_a_stranger_unauthorized(tmp_path, case):
+    b = admitted_through_connect(tmp_path)
+    replace(StateDir(tmp_path).pending, case.raw + b'\n')
+    assert ping(b, THIRD_PARTY)['error'] == 'unauthorized'

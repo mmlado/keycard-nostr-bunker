@@ -46,6 +46,16 @@ def defer(client: str, perms: Permissions) -> None:
     return None
 
 
+def _number(token: str) -> int | None:
+    # int() also takes '-1' and '1_000', and refuses digits such as superscripts.
+    if not token.isdigit():
+        return None
+    try:
+        return int(token)
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class ClientRecord:
     """A client, when it was admitted or asked, through which relay, and what it requested."""
@@ -67,8 +77,8 @@ class ClientRecord:
             if token.startswith(PERMS_TOKEN):
                 perms = Permissions(frozenset(
                     item for item in token[len(PERMS_TOKEN):].split(',') if item))
-            elif since is None and token.isdigit():
-                since = int(token)
+            elif since is None and (number := _number(token)) is not None:
+                since = number
             elif not via:
                 via = token
         return cls(tokens[0], since, via, perms)
@@ -157,7 +167,8 @@ class _RecordFile:
     def _read(self) -> dict[str, ClientRecord]:
         assert self._path is not None
         try:
-            text = self._path.read_text()
+            # Not 'replace': some locales can neither print nor write back U+FFFD.
+            text = self._path.read_text(errors='backslashreplace')
         except FileNotFoundError:
             return {}
         records = {}
