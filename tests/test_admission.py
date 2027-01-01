@@ -2,6 +2,7 @@
 state directory stand in for the bunker and the CLI."""
 
 import codecs
+import errno
 import fcntl
 import locale
 import logging
@@ -1029,3 +1030,581 @@ def test_a_read_inside_a_revoke_returns_and_the_revoke_keeps_the_lock(tmp_path, 
     assert Call(lambda: adm.revoke(A)).result().rotated
     assert seen == [(old, False)]
     assert new_secret_in(tmp_path / 'secret') not in (None, old)
+
+
+# a revoke that ends partway
+
+D, E = ('d' * 64), ('e' * 64)
+OLD = 'abc'
+# The first record of a file sorts after its last, so a file written back sorted is noticed.
+OTHERS = {'clients': (C, B), 'pending': (E, D)}
+IN_FILES = {'clients': ('clients',), 'pending': ('pending',), 'both': ('clients', 'pending'),
+            'neither': ()}
+FOUND = {'clients': 'removed', 'pending': 'dropped_pending'}
+PERMS = ' perms=nip44_encrypt,sign_event:1'
+UNREADABLE = ['a directory', pytest.param('mode 000', marks=root_ignores_modes)]
+RAISED = {'a directory': IsADirectoryError, 'mode 000': PermissionError}
+EITHER_SECRET = pytest.mark.parametrize('fixed', ['', SECRET], ids=['generated', 'fixed'])
+LISTED = pytest.mark.parametrize('listed', [False, True], ids=['new', 'has listed both files'])
+
+
+def rows(*keys):
+    """A record for each key: a time and a relay, and permissions for the first of a file."""
+    return ''.join(f'{key} {1700000000 + n} {RELAY}{PERMS if key in (C, E) else ""}\n'
+                   for n, key in enumerate(keys))
+
+
+def lay_out(state, where):
+    """secret, clients, pending and the lock file, with A in the files that `where` names."""
+    files = {'secret': OLD + '\n',
+             'clients': rows(C, A, B) if 'clients' in IN_FILES[where] else rows(C, B),
+             'pending': rows(E, A, D) if 'pending' in IN_FILES[where] else rows(E, D)}
+    for name, text in files.items():
+        (state / name).write_text(text)
+        (state / name).chmod(0o600)
+    os.close(os.open(state / 'admission.lock', os.O_RDWR | os.O_CREAT, 0o600))
+    return contents(state)
+
+
+def contents(state):
+    """The bytes of each file of the directory."""
+    return {path.name: path.read_bytes() if path.is_file() else 'a directory'
+            for path in sorted(state.iterdir())}
+
+
+def holding(state):
+    """The record files that hold a line of A."""
+    return {name for name in ('clients', 'pending')
+            if A in [line.split()[0] for line in (state / name).read_text().splitlines()]}
+
+
+def without_a(content):
+    """The bytes of a record file without the lines of A."""
+    return b''.join(line for line in content.splitlines(keepends=True)
+                    if line.split()[:1] != [A.encode()])
+
+
+def only_a_went(state, before):
+    """clients and pending hold the lines that they held, in their order, but for those of A."""
+    for name in ('clients', 'pending'):
+        assert (state / name).read_bytes() == without_a(before[name])
+
+
+def cannot_read(state, name, kind):
+    """Put something in the way of a read of the file; returns what takes it away again."""
+    path = state / name
+    if kind == 'mode 000':
+        path.chmod(0)
+        return lambda: path.chmod(0o600)
+    path.rename(state / 'aside')
+    path.mkdir()
+    return lambda: (path.rmdir(), (state / 'aside').rename(path))
+
+
+def revocation(result):
+    """The values of a Revocation that are true."""
+    return {name for name in ('removed', 'dropped_pending', 'in_config', 'rotated',
+                              'secret_fixed') if getattr(result, name)}
+
+
+def recorded_writes(monkeypatch, stop_after=None):
+    """Wrap the write_private that admission.py calls: the names written, and a stop after one."""
+    made, real = [], admission.write_private
+
+    def write_private(path, text):
+        real(path, text)
+        made.append(path.name)
+        if len(made) == stop_after:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(admission, 'write_private', write_private)
+    return made
+
+
+@LISTED
+@EITHER_SECRET
+@pytest.mark.parametrize('kind', UNREADABLE)
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('where', list(IN_FILES))
+def test_a_revoke_that_cannot_read_a_record_file_changes_nothing(tmp_path, emitted, where, name,
+                                                                 kind, fixed, listed):
+    before = lay_out(tmp_path, where)
+    adm = Admission(StateDir(tmp_path), secret=fixed)
+    if listed:
+        assert len(adm.clients()) + len(adm.pending()) == 4 + len(IN_FILES[where])
+    take_away = cannot_read(tmp_path, name, kind)
+    emitted()
+    with pytest.raises(RAISED[kind]):
+        adm.revoke(A)
+    assert emitted() == QUIET
+    take_away()
+    assert contents(tmp_path) == before and lock_is_free(tmp_path)
+
+
+@pytest.mark.parametrize('kind,code', [
+    ('a link to itself', errno.ELOOP),
+    pytest.param('empty, at mode 000', errno.EACCES, marks=root_ignores_modes)])
+def test_a_revoke_changes_nothing_for_a_pending_that_only_looks_missing_or_empty(tmp_path, kind,
+                                                                                 code):
+    before = lay_out(tmp_path, 'clients')
+    pending = tmp_path / 'pending'
+    pending.unlink()
+    if kind == 'a link to itself':
+        pending.symlink_to(pending)
+    else:
+        pending.touch(mode=0)
+    with pytest.raises(OSError) as raised:
+        Admission(StateDir(tmp_path)).revoke(A)
+    assert raised.value.errno == code and lock_is_free(tmp_path)
+    pending.unlink()
+    del before['pending']
+    assert contents(tmp_path) == before
+
+
+@EITHER_SECRET
+@pytest.mark.parametrize('where', list(IN_FILES))
+def test_a_revoke_writes_the_secret_before_it_takes_a_record_out(tmp_path, monkeypatch, where,
+                                                                 fixed):
+    lay_out(tmp_path, where)
+    made = recorded_writes(monkeypatch)
+    Admission(StateDir(tmp_path), secret=fixed).revoke(A)
+    if fixed:
+        # Not pinned: what a revoke does with the secret file while a secret is fixed.
+        made = [name for name in made if name != 'secret']
+    first = ['secret'] if IN_FILES[where] and not fixed else []
+    assert made[:len(first)] == first
+    assert sorted(made[len(first):]) == sorted(IN_FILES[where])
+
+
+@pytest.mark.parametrize('where,stop_after', [
+    ('clients', 1), ('clients', 2), ('pending', 1), ('pending', 2),
+    ('both', 1), ('both', 2), ('both', 3)])
+def test_a_revoke_stopped_after_a_write_has_rotated_and_a_second_one_finishes(
+        tmp_path, monkeypatch, emitted, where, stop_after):
+    before = lay_out(tmp_path, where)
+    recorded_writes(monkeypatch, stop_after=stop_after)
+    emitted()
+    with pytest.raises(KeyboardInterrupt):
+        Admission(StateDir(tmp_path)).revoke(A)
+    assert emitted() == QUIET and lock_is_free(tmp_path)
+    first = new_secret_in(tmp_path / 'secret')
+    assert first is not None
+    after = contents(tmp_path)
+    if stop_after == 1:
+        assert (after['clients'], after['pending']) == (before['clients'], before['pending'])
+    left = holding(tmp_path)
+    if stop_after > len(IN_FILES[where]):
+        assert not left
+    result = revocation(Admission(StateDir(tmp_path)).revoke(A))
+    if left:
+        assert result == {'rotated'} | {FOUND[name] for name in left}
+        assert new_secret_in(tmp_path / 'secret') not in (None, first)
+    else:
+        assert result == set() and contents(tmp_path) == after
+    only_a_went(tmp_path, before)
+    assert sorted(contents(tmp_path)) == sorted(before)
+
+
+@pytest.mark.parametrize('authorized', [[], [A]], ids=['not in the config', 'in the config too'])
+@pytest.mark.parametrize('where', ['clients', 'pending', 'both'])
+def test_a_revoke_that_cannot_write_the_secret_changes_nothing(tmp_path, emitted, where,
+                                                               authorized):
+    before = lay_out(tmp_path, where)
+    (tmp_path / 'secret.tmp').mkdir()
+    emitted()
+    with pytest.raises(IsADirectoryError):
+        Admission(StateDir(tmp_path), authorized=authorized).revoke(A)
+    assert emitted() == QUIET
+    (tmp_path / 'secret.tmp').rmdir()
+    assert contents(tmp_path) == before and lock_is_free(tmp_path)
+
+
+UNWRITABLE = pytest.mark.parametrize('where,name', [
+    ('clients', 'clients'), ('pending', 'pending'), ('both', 'clients'), ('both', 'pending')])
+
+
+@UNWRITABLE
+def test_a_revoke_that_cannot_write_a_record_file_has_rotated_and_a_second_one_finishes(
+        tmp_path, emitted, where, name):
+    before = lay_out(tmp_path, where)
+    (tmp_path / f'{name}.tmp').mkdir()
+    emitted()
+    with pytest.raises(IsADirectoryError):
+        Admission(StateDir(tmp_path)).revoke(A)
+    assert emitted() == QUIET
+    (tmp_path / f'{name}.tmp').rmdir()
+    first = new_secret_in(tmp_path / 'secret')
+    assert first is not None
+    assert (tmp_path / name).read_bytes() == before[name] and lock_is_free(tmp_path)
+    left = holding(tmp_path)
+    result = revocation(Admission(StateDir(tmp_path)).revoke(A))
+    assert result == {'rotated'} | {FOUND[file] for file in left}
+    assert new_secret_in(tmp_path / 'secret') not in (None, first)
+    only_a_went(tmp_path, before)
+    assert sorted(contents(tmp_path)) == sorted(before)
+
+
+@UNWRITABLE
+def test_with_a_fixed_secret_a_record_file_that_cannot_be_written_raises(tmp_path, emitted,
+                                                                         where, name):
+    before = lay_out(tmp_path, where)
+    (tmp_path / f'{name}.tmp').mkdir()
+    emitted()
+    with pytest.raises(IsADirectoryError):
+        Admission(StateDir(tmp_path), secret=SECRET).revoke(A)
+    assert emitted() == QUIET and lock_is_free(tmp_path)
+    assert (tmp_path / name).read_bytes() == before[name]
+    (tmp_path / f'{name}.tmp').rmdir()
+    left = holding(tmp_path)
+    assert name in left
+    result = revocation(Admission(StateDir(tmp_path), secret=SECRET).revoke(A))
+    assert result == {'secret_fixed'} | {FOUND[file] for file in left}
+    only_a_went(tmp_path, before)
+
+
+@pytest.mark.parametrize('code', [errno.EACCES, errno.ENOSPC], ids=['EACCES', 'ENOSPC'])
+@pytest.mark.parametrize('name', ['secret', 'clients', 'pending'])
+def test_a_revoke_raises_whatever_a_write_raises(tmp_path, monkeypatch, emitted, name, code):
+    before = lay_out(tmp_path, 'both')
+    error, real = OSError(code, os.strerror(code)), admission.write_private
+
+    def write_private(path, text):
+        if path.name == name:
+            raise error
+        real(path, text)
+
+    monkeypatch.setattr(admission, 'write_private', write_private)
+    emitted()
+    with pytest.raises(OSError) as raised:
+        Admission(StateDir(tmp_path)).revoke(A)
+    assert raised.value is error and emitted() == QUIET and lock_is_free(tmp_path)
+    after = contents(tmp_path)
+    if name == 'secret':
+        assert after == before
+    else:
+        assert after[name] == before[name] and new_secret_in(tmp_path / 'secret') is not None
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+def test_the_same_admission_finishes_a_revoke_that_could_not_write_a_record_file(tmp_path, name):
+    lay_out(tmp_path, name)
+    adm = Admission(StateDir(tmp_path))
+    assert adm.known(A)
+    (tmp_path / f'{name}.tmp').mkdir()
+    with pytest.raises(IsADirectoryError):
+        adm.revoke(A)
+    (tmp_path / f'{name}.tmp').rmdir()
+    first = new_secret_in(tmp_path / 'secret')
+    assert first is not None and adm.known(A)
+    assert revocation(adm.revoke(A)) == {FOUND[name], 'rotated'} and not adm.known(A)
+    assert new_secret_in(tmp_path / 'secret') not in (None, first)
+
+
+@EITHER_SECRET
+@pytest.mark.parametrize('where', ['clients', 'pending', 'both'])
+def test_a_revoke_takes_the_lock_once_and_holds_it_at_every_write(tmp_path, monkeypatch, where,
+                                                                  fixed):
+    lay_out(tmp_path, where)
+    adm = Admission(StateDir(tmp_path), secret=fixed)
+    calls = wrapped_flock(monkeypatch)
+    seen, real = [], admission.write_private
+
+    def write_private(path, text):
+        seen.append((lock_is_free(tmp_path), [operation for operation, _ in calls]))
+        real(path, text)
+
+    monkeypatch.setattr(admission, 'write_private', write_private)
+    adm.revoke(A)
+    assert seen and not any(free for free, _ in seen)
+    assert seen[-1][1] == [fcntl.LOCK_EX]
+
+
+def waited(state, where, listed, change):
+    """What a revoke returns that waited for the lock while its holder made the change."""
+    lay_out(state, where)
+    adm = Admission(StateDir(state))
+    if listed:
+        assert len(adm.clients()) + len(adm.pending()) == 4 + len(IN_FILES[where])
+    with held_elsewhere(state):
+        revoke = Call(lambda: adm.revoke(A))
+        assert not revoke.returned_within(0.3)
+        change()
+    return revocation(revoke.result())
+
+
+def renamed_onto(state, name, text):
+    (state / 'placed').write_text(text)
+    os.replace(state / 'placed', state / name)
+
+
+def overwritten(state, name, text):
+    """Write over the start of the file and set its times back: its stamp stays."""
+    path = state / name
+    before = path.stat()
+    with open(path, 'r+') as f:
+        f.write(text)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert ((after.st_ino, after.st_mtime_ns, after.st_size)
+            == (before.st_ino, before.st_mtime_ns, before.st_size))
+
+
+CAME = pytest.mark.parametrize('name,result', [('clients', {'removed', 'rotated'}),
+                                               ('pending', {'dropped_pending', 'rotated'})])
+
+
+@LISTED
+@CAME
+def test_a_revoke_that_waited_for_the_lock_takes_out_a_record_that_came_meanwhile(
+        tmp_path, name, result, listed):
+    first, last = OTHERS[name]
+    came = rows(first, A, last)
+    assert waited(tmp_path, 'neither', listed,
+                  lambda: renamed_onto(tmp_path, name, came)) == result
+    assert new_secret_in(tmp_path / 'secret') is not None
+    other = 'pending' if name == 'clients' else 'clients'
+    assert (tmp_path / name).read_bytes() == without_a(came.encode())
+    assert (tmp_path / other).read_text() == rows(*OTHERS[other])
+
+
+@LISTED
+@CAME
+def test_a_revoke_that_waited_for_the_lock_takes_out_a_record_that_came_in_place_meanwhile(
+        tmp_path, name, result, listed):
+    first, _ = OTHERS[name]
+    assert waited(tmp_path, 'neither', listed,
+                  lambda: overwritten(tmp_path, name, rows(first, A))) == result
+    assert new_secret_in(tmp_path / 'secret') is not None
+    other = 'pending' if name == 'clients' else 'clients'
+    assert (tmp_path / name).read_text() == rows(first)
+    assert (tmp_path / other).read_text() == rows(*OTHERS[other])
+
+
+@LISTED
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+def test_a_revoke_that_waited_for_the_lock_rotates_nothing_for_a_record_that_went_meanwhile(
+        tmp_path, name, listed):
+    assert waited(tmp_path, name, listed,
+                  lambda: renamed_onto(tmp_path, name, rows(*OTHERS[name]))) == set()
+    assert (tmp_path / 'secret').read_text() == OLD + '\n'
+    assert all((tmp_path / file).read_text() == rows(*OTHERS[file])
+               for file in ('clients', 'pending'))
+
+
+@pytest.mark.parametrize('where', ['clients', 'pending', 'both'])
+def test_with_a_fixed_secret_the_revoke_that_takes_the_record_out_says_that_it_is_fixed(
+        tmp_path, where):
+    before = lay_out(tmp_path, where)
+    take_away = cannot_read(tmp_path, 'pending', 'a directory')
+    with pytest.raises(IsADirectoryError):
+        Admission(StateDir(tmp_path), secret=SECRET).revoke(A)
+    take_away()
+    assert contents(tmp_path) == before and lock_is_free(tmp_path)
+    result = revocation(Admission(StateDir(tmp_path), secret=SECRET).revoke(A))
+    assert result == {'secret_fixed'} | {FOUND[name] for name in IN_FILES[where]}
+    only_a_went(tmp_path, before)
+
+
+@pytest.mark.parametrize('where,fixed,result', [
+    ('clients', '', {'removed', 'rotated'}),
+    ('pending', '', {'dropped_pending', 'rotated'}),
+    ('both', '', {'removed', 'dropped_pending', 'rotated'}),
+    ('neither', '', set()),
+    ('clients', SECRET, {'removed', 'secret_fixed'}),
+    ('pending', SECRET, {'dropped_pending', 'secret_fixed'}),
+    ('both', SECRET, {'removed', 'dropped_pending', 'secret_fixed'}),
+    ('neither', SECRET, set())])
+def test_a_revoke_with_nothing_in_its_way(tmp_path, emitted, where, fixed, result):
+    before = lay_out(tmp_path, where)
+    rotations = []
+    emitted()
+    adm = Admission(StateDir(tmp_path), secret=fixed, rotate=not fixed,
+                    on_rotate=lambda: rotations.append(1))
+    assert revocation(adm.revoke(A)) == result
+    assert emitted() == QUIET and rotations == []
+    only_a_went(tmp_path, before)
+    if 'rotated' in result:
+        assert new_secret_in(tmp_path / 'secret') is not None
+    if not result and not fixed:
+        assert contents(tmp_path) == before
+    # Not pinned: what a revoke does with the secret file while a secret is fixed.
+    apart = {'secret'} if fixed else set()
+    assert set(contents(tmp_path)) - apart == set(before) - apart and lock_is_free(tmp_path)
+
+
+@CAME
+def test_a_revoke_reads_anew_a_file_that_changed_under_the_stamp_it_had(tmp_path, name, result):
+    lay_out(tmp_path, 'neither')
+    adm = Admission(StateDir(tmp_path))
+    assert len(adm.clients()) + len(adm.pending()) == 4
+    first, _ = OTHERS[name]
+    overwritten(tmp_path, name, rows(first, A))
+    assert revocation(adm.revoke(A)) == result
+    assert new_secret_in(tmp_path / 'secret') is not None
+    assert (tmp_path / name).read_text() == rows(first)
+
+
+@pytest.mark.parametrize('where,missing,result', [
+    ('clients', ('pending',), {'removed', 'rotated'}),
+    ('pending', ('clients',), {'dropped_pending', 'rotated'}),
+    ('neither', ('clients',), set()), ('neither', ('pending',), set()),
+    ('neither', ('clients', 'pending'), set())])
+def test_a_revoke_reads_a_missing_record_file_as_empty_and_does_not_make_it(tmp_path, where,
+                                                                            missing, result):
+    lay_out(tmp_path, where)
+    for name in missing:
+        (tmp_path / name).unlink()
+    before = contents(tmp_path)
+    assert revocation(Admission(StateDir(tmp_path)).revoke(A)) == result
+    after = contents(tmp_path)
+    assert sorted(after) == sorted(before)
+    if result:
+        assert new_secret_in(tmp_path / 'secret') is not None
+    else:
+        assert after == before
+    for name in {'clients', 'pending'} - set(missing):
+        assert after[name] == without_a(before[name])
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+def test_a_revoke_rotates_nothing_for_a_record_of_a_listed_file_that_is_gone(tmp_path, name):
+    lay_out(tmp_path, name)
+    adm = Admission(StateDir(tmp_path))
+    assert len(adm.clients()) + len(adm.pending()) == 5
+    (tmp_path / name).unlink()
+    before = contents(tmp_path)
+    assert revocation(adm.revoke(A)) == set() and contents(tmp_path) == before
+
+
+SPOILED = [pytest.param(lambda path: path.chmod(0), marks=root_ignores_modes, id='mode 000'),
+           pytest.param(lambda path: path.write_bytes(b'\xff\n'), id='a byte 0xff'),
+           pytest.param(lambda path: path.unlink(), id='not there')]
+
+
+@pytest.mark.parametrize('spoil', SPOILED)
+@pytest.mark.parametrize('where', list(IN_FILES))
+def test_a_secret_that_cannot_be_read_does_not_stop_a_revoke(tmp_path, emitted, where, spoil):
+    before = lay_out(tmp_path, where)
+    secret = tmp_path / 'secret'
+    spoil(secret)
+
+    def seen():
+        """The inode and the mode of the file, and its bytes once it can be read."""
+        if not secret.exists():
+            return None
+        status = secret.stat()
+        secret.chmod(0o600)
+        content = secret.read_bytes()
+        secret.chmod(stat.S_IMODE(status.st_mode))
+        return status.st_ino, status.st_mode, content
+
+    was = seen()
+    emitted()
+    result = revocation(Admission(StateDir(tmp_path)).revoke(A))
+    found = {FOUND[name] for name in IN_FILES[where]}
+    assert result == found | ({'rotated'} if found else set())
+    assert emitted() == QUIET and lock_is_free(tmp_path)
+    if found:
+        assert new_secret_in(secret) is not None
+    else:
+        assert seen() == was
+    only_a_went(tmp_path, before)
+    names = {path.name for path in tmp_path.iterdir()}
+    assert names == set(before) - (set() if secret.exists() else {'secret'})
+
+
+NAMED = {'in the place of its permissions': (RELAY, f' perms={A}'),
+         'at the end of its relay': (f'{RELAY}/{A}', PERMS),
+         'in the place of its relay': (A, PERMS)}
+
+
+def naming(key, where):
+    """The record of another key with A somewhere in it."""
+    relay, perms = NAMED[where]
+    return f'{key} 1700000000 {relay}{perms}\n'
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('where', list(NAMED))
+def test_a_pubkey_in_the_record_of_another_is_no_record_of_it(tmp_path, monkeypatch, name,
+                                                              where):
+    lay_out(tmp_path, 'neither')
+    (tmp_path / name).write_text(naming(OTHERS[name][0], where))
+    before = contents(tmp_path)
+    made = recorded_writes(monkeypatch)
+    assert revocation(Admission(StateDir(tmp_path)).revoke(A)) == set()
+    assert made == [] and contents(tmp_path) == before
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('word', [A.encode() + b'\xff', A.upper().encode()],
+                         ids=['a byte 0xff more', 'upper case'])
+def test_a_first_word_that_is_not_the_pubkey_is_no_record_of_it(tmp_path, monkeypatch, name,
+                                                                word):
+    lay_out(tmp_path, 'neither')
+    (tmp_path / name).write_bytes(word + f' 1700000000 {RELAY}\n'.encode())
+    before = contents(tmp_path)
+    made = recorded_writes(monkeypatch)
+    assert revocation(Admission(StateDir(tmp_path)).revoke(A)) == set()
+    assert made == [] and contents(tmp_path) == before
+
+
+def takes_only_a_out(state, name, text):
+    """A revoke of A takes the lines of A, and nothing else, out of a file with that text."""
+    lay_out(state, 'neither')
+    (state / name).write_text(text)
+    before = contents(state)
+    assert revocation(Admission(StateDir(state)).revoke(A)) == {FOUND[name], 'rotated'}
+    assert new_secret_in(state / 'secret') is not None
+    only_a_went(state, before)
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('where', list(NAMED))
+def test_a_record_that_names_the_pubkey_stays_when_the_pubkey_goes(tmp_path, name, where):
+    first, last = OTHERS[name]
+    takes_only_a_out(tmp_path, name, naming(first, where) + f'{A} 1700000001 {RELAY}\n'
+                     f'{last} 1700000002 {RELAY}\n')
+
+
+SHAPES = [pytest.param(A, id='alone on its line'),
+          pytest.param(f' {A} 1700000001 {RELAY}', id='after a blank'),
+          pytest.param(f'{A}\t1700000001\t{RELAY}', id='with tabs'),
+          pytest.param(f'{A} 1700000001 {RELAY} perms=nip44_encrypt', id='with permissions')]
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('line', SHAPES)
+def test_a_record_of_the_pubkey_counts_in_each_shape(tmp_path, name, line):
+    first, last = OTHERS[name]
+    takes_only_a_out(tmp_path, name, f'{rows(first)}{line}\n{last} 1700000002 {RELAY}\n')
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+@pytest.mark.parametrize('between', ['\n \n', '\f'], ids=['a line of blanks', 'a form feed'])
+def test_a_record_of_the_pubkey_counts_after_whatever_ends_a_line(tmp_path, name, between):
+    lay_out(tmp_path, 'neither')
+    first, last = OTHERS[name]
+    laid = rows(first, A, last)
+    (tmp_path / name).write_text(laid.replace('\n', between, 1))
+    assert revocation(Admission(StateDir(tmp_path)).revoke(A)) == {FOUND[name], 'rotated'}
+    assert new_secret_in(tmp_path / 'secret') is not None
+    assert (tmp_path / name).read_bytes() == without_a(laid.encode())
+
+
+@pytest.mark.parametrize('name', ['clients', 'pending'])
+def test_two_lines_of_the_pubkey_in_one_file_both_go(tmp_path, name):
+    first, last = OTHERS[name]
+    takes_only_a_out(tmp_path, name, rows(first, A, last, A))
+
+
+def test_a_revoke_takes_only_the_pubkey_out_of_a_pending_file_over_its_limit(tmp_path):
+    others = [f'{n:064x}' for n in range(PENDING_LIMIT + 1)]
+    takes_only_a_out(tmp_path, 'pending', rows(*others, A))
+
+
+def test_a_revoke_of_a_client_from_the_config_alone_writes_nothing(tmp_path, monkeypatch):
+    before = lay_out(tmp_path, 'neither')
+    made = recorded_writes(monkeypatch)
+    assert revocation(Admission(StateDir(tmp_path), authorized=[A]).revoke(A)) == {'in_config'}
+    assert made == [] and contents(tmp_path) == before

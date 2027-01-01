@@ -147,6 +147,11 @@ class _RecordFile:
         self._store(records)
         return True
 
+    def holds(self, pubkey: str) -> bool:
+        """Callers hold the admission locks."""
+        # Not get(): its cache answers for a file that can no longer be read.
+        return pubkey in self._fresh()
+
     def _current(self) -> dict[str, ClientRecord]:
         if self._path is None:
             return self._records
@@ -376,11 +381,13 @@ class Admission:
     def revoke(self, pubkey: str) -> Revocation:
         """Remove a client and any pending request, and rotate the secret it knew."""
         with self._locks.held():
-            removed = self._clients.remove(pubkey)
-            dropped = self._pending.remove(pubkey)
-            knew_secret = removed or dropped
+            # Rotate first: a revoke cut short must not leave the client out under the old secret.
+            in_clients, in_pending = self._clients.holds(pubkey), self._pending.holds(pubkey)
+            knew_secret = in_clients or in_pending
             rotated = knew_secret and self._secret.rotatable
             if rotated:
                 self._secret.rotate()
+            removed = self._clients.remove(pubkey)
+            dropped = self._pending.remove(pubkey)
         return Revocation(removed, dropped, pubkey in self._authorized, rotated,
                           knew_secret and not self._secret.rotatable)
