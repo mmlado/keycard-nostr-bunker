@@ -8,13 +8,15 @@ import locale
 import logging
 import os
 import re
+import resource
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -985,17 +987,19 @@ def test_reads_at_the_same_time_make_one_secret(tmp_path, content, connects):
         before = made
 
 
-@pytest.mark.parametrize('flock', [True, False], ids=['flock', 'no flock'])
-def test_a_read_of_the_secret_waits_for_a_connect_in_another_thread(tmp_path, monkeypatch, flock):
+@pytest.mark.parametrize('kind', ['flock', 'no flock', 'lock file removed meanwhile'])
+def test_a_read_of_the_secret_waits_for_a_connect_in_another_thread(tmp_path, monkeypatch, kind):
     (tmp_path / 'secret').write_bytes(b'abc\n')
     adm = Admission(StateDir(tmp_path))
-    if not flock:
+    if kind == 'no flock':
         monkeypatch.setattr(admission, 'fcntl', None)
     reads, returned = [], []
     real = admission._Secret.matches
 
     def matches(self, offered):
         if not reads:
+            if kind == 'lock file removed meanwhile':
+                (tmp_path / 'admission.lock').unlink()
             reads.append(Call(lambda: adm.secret))
             returned.append(reads[0].returned_within(0.3))
         return real(self, offered)
@@ -1608,3 +1612,181 @@ def test_a_revoke_of_a_client_from_the_config_alone_writes_nothing(tmp_path, mon
     made = recorded_writes(monkeypatch)
     assert revocation(Admission(StateDir(tmp_path), authorized=[A]).revoke(A)) == {'in_config'}
     assert made == [] and contents(tmp_path) == before
+
+
+# the lock file is open only while the lock is held
+
+LOCKING = {
+    'a read of the secret': (lambda adm: adm.secret, None),
+    'a connect': (lambda adm: adm.connect(A, OLD, '', RELAY), None),
+    'a connect with a wrong secret': (lambda adm: adm.connect(A, 'x', '', RELAY), AdmissionError),
+    'a connect of a client': (lambda adm: adm.connect(B, 'x', '', RELAY), None),
+    'an approval': (lambda adm: adm.approve(D), None),
+    'an approval of no request': (lambda adm: adm.approve(A), AdmissionError),
+    'a revoke': (lambda adm: adm.revoke(B), None),
+    'a revoke of no client': (lambda adm: adm.revoke(A), None),
+}
+REPLACED = pytest.mark.parametrize('replace', [
+    lambda state: (state / 'admission.lock').unlink(),
+    lambda state: ((state / 'new').touch(0o600),
+                   os.replace(state / 'new', state / 'admission.lock')),
+    lambda state: (state.rename(state.with_name('old')),
+                   shutil.copytree(state.with_name('old'), state)),
+], ids=['removed', 'renamed over', 'in a copy of the directory'])
+
+
+def open_on(path):
+    """How many descriptors of this process are open on the file at path."""
+    there, count = path.stat(), 0
+    for fd in os.listdir('/dev/fd'):
+        # The listing had a descriptor of its own, which is closed by now.
+        with suppress(OSError):
+            count += os.path.samestat(os.fstat(int(fd)), there)
+    return count
+
+
+@pytest.mark.parametrize('call,raised', LOCKING.values(), ids=list(LOCKING))
+def test_a_call_leaves_the_lock_file_closed(tmp_path, call, raised):
+    lay_out(tmp_path, 'neither')
+    adm = Admission(StateDir(tmp_path))
+    with pytest.raises(raised) if raised else suppress():
+        call(adm)
+    assert open_on(tmp_path / 'admission.lock') == 0
+
+
+@pytest.mark.parametrize('answer', [True, False, None], ids=['yes', 'no', 'no decision'])
+def test_the_lock_file_is_closed_while_the_approver_is_asked_and_after_its_answer(
+        tmp_path, answer):
+    lay_out(tmp_path, 'neither')
+    lock, asked = tmp_path / 'admission.lock', []
+
+    def approver(client, perms):
+        asked.append(open_on(lock))
+        return answer
+
+    adm = Admission(StateDir(tmp_path), approver=approver)
+    with suppress(AdmissionError):
+        adm.connect(A, OLD, '', RELAY)
+    assert asked == [0] and open_on(lock) == 0
+
+
+@pytest.mark.parametrize('operation', ['LOCK_EX', 'LOCK_UN'])
+@pytest.mark.parametrize('error', [OSError(errno.ENOLCK, 'no locks'), KeyboardInterrupt()],
+                         ids=['ENOLCK', 'KeyboardInterrupt'])
+def test_a_flock_that_raises_leaves_the_lock_file_closed_and_the_next_call_locks_it(
+        tmp_path, monkeypatch, operation, error):
+    lay_out(tmp_path, 'neither')
+    adm = Admission(StateDir(tmp_path))
+
+    def flock(fd, called):
+        fcntl.flock(fd, called)
+        if called == LOCK_NAMES[operation]:
+            raise error
+
+    monkeypatch.setattr(admission, 'fcntl', SimpleNamespace(flock=flock, **LOCK_NAMES))
+    with pytest.raises(type(error)) as raised:
+        adm.secret
+    assert raised.value is error
+    assert open_on(tmp_path / 'admission.lock') == 0 and lock_is_free(tmp_path)
+    calls = wrapped_flock(monkeypatch)
+    assert adm.secret == OLD
+    assert calls[0] == [fcntl.LOCK_EX, True]
+
+
+@pytest.mark.parametrize('name,call', [('secret', LOCKING['a revoke'][0]),
+                                       ('clients', LOCKING['a connect'][0])],
+                         ids=['a revoke', 'a connect'])
+def test_a_write_that_fails_leaves_the_lock_file_closed_and_the_next_call_locks_it(
+        tmp_path, monkeypatch, name, call):
+    lay_out(tmp_path, 'neither')
+    adm = Admission(StateDir(tmp_path))
+    (tmp_path / f'{name}.tmp').mkdir()
+    with pytest.raises(IsADirectoryError):
+        call(adm)
+    assert open_on(tmp_path / 'admission.lock') == 0 and lock_is_free(tmp_path)
+    calls = wrapped_flock(monkeypatch)
+    assert adm.secret == OLD
+    assert calls[0] == [fcntl.LOCK_EX, True]
+
+
+@REPLACED
+def test_every_call_waits_for_the_lock_file_that_is_there_now(tmp_path, replace):
+    state = tmp_path / 'state'
+    state.mkdir()
+    lay_out(state, 'neither')
+    # The secret is fixed, so the revoke does not change what the connect needs.
+    calls = [lambda adm: adm.secret, lambda adm: adm.connect(A, SECRET, '', RELAY),
+             lambda adm: adm.approve(D), lambda adm: adm.revoke(B)]
+    each = [(call, Admission(StateDir(state), secret=SECRET)) for call in calls]
+    assert [adm.secret for _, adm in each] == [SECRET] * 4
+    replace(state)
+    with held_elsewhere(state):
+        waiting = [Call(lambda call=call, adm=adm: call(adm)) for call, adm in each]
+        assert not waiting[0].returned_within(0.3)
+        assert not any(call.returned_within(0) for call in waiting)
+    read, connected, approved, revoked = (call.result() for call in waiting)
+    assert (read, connected, approved.pubkey, revoked.removed) == (SECRET, 'ack', D, True)
+    assert {record.pubkey for record in each[0][1].clients()} == {C, A, D}
+
+
+@REPLACED
+def test_a_client_revoked_during_a_connect_stays_out_after_the_lock_file_was_replaced(
+        tmp_path, monkeypatch, replace):
+    state = tmp_path / 'state'
+    state.mkdir()
+    lay_out(state, 'neither')
+    bunker, cli = Admission(StateDir(state)), Admission(StateDir(state))
+    assert bunker.secret == OLD
+    replace(state)
+    writes, revokes = [], []
+    real = admission.write_private
+
+    def write_private(path, text):
+        writes.append(path.name)
+        if len(writes) == 1:
+            assert open_on(state / 'admission.lock') == 1
+            revokes.append(Call(lambda: cli.revoke(B)))
+            assert not revokes[0].returned_within(0.3)
+        real(path, text)
+
+    monkeypatch.setattr(admission, 'write_private', write_private)
+    assert bunker.connect(A, OLD, '', RELAY) == 'ack'
+    assert revocation(revokes[0].result()) == {'removed', 'rotated'}
+    assert [record.pubkey for record in bunker.clients()] == [C, A]
+
+
+@pytest.mark.parametrize('kind', UNREADABLE)
+def test_calls_raise_while_the_lock_file_cannot_be_opened(tmp_path, kind):
+    before = lay_out(tmp_path, 'neither')
+    adm = Admission(StateDir(tmp_path))
+    assert adm.secret == OLD
+    put_right = cannot_read(tmp_path, 'admission.lock', kind)
+    for call, _ in LOCKING.values():
+        with pytest.raises(RAISED[kind], match='admission.lock'):
+            call(adm)
+    assert adm.admitted(B) and adm.known(D) and len(adm.clients()) == len(adm.pending()) == 2
+    put_right()
+    assert contents(tmp_path) == before and adm.secret == OLD
+
+
+def test_a_call_raises_while_no_descriptor_is_free(tmp_path):
+    lay_out(tmp_path, 'neither')
+    adm = Admission(StateDir(tmp_path))
+    assert adm.secret == OLD
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))
+    try:
+        with pytest.raises(OSError, match='admission.lock') as raised:
+            adm.connect(B, 'x', '', RELAY)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert raised.value.errno == errno.EMFILE
+
+
+def test_a_call_after_the_state_directory_was_removed_makes_it_again(tmp_path):
+    state = tmp_path / 'state'
+    adm = Admission(StateDir(state), secret=SECRET)
+    for _ in range(2):
+        assert adm.secret == SECRET
+        assert mode(state) == 0o700 and mode(state / 'admission.lock') == 0o600
+        shutil.rmtree(state)

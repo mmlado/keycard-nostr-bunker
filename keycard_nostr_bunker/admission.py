@@ -241,24 +241,28 @@ class _Locks:
     def __init__(self, path: Path | None):
         self._path = path
         self._thread_lock = threading.RLock()
-        self._depth = 0
-        self._fd: int | None = None
+        self._file_locked = False
 
     @contextmanager
     def held(self) -> Iterator[None]:
         with self._thread_lock:
-            if self._depth == 0 and self._path is not None and fcntl is not None:
-                if self._fd is None:
-                    make_private_dir(self._path.parent)
-                    self._fd = os.open(self._path, os.O_RDWR | os.O_CREAT, FILE_MODE)
-                fcntl.flock(self._fd, fcntl.LOCK_EX)
-            self._depth += 1
-            try:
+            if self._file_locked or self._path is None or fcntl is None:
                 yield
+                return
+            make_private_dir(self._path.parent)
+            # Not kept open between holds: by the next one another file can be at the path.
+            fd = os.open(self._path, os.O_RDWR | os.O_CREAT, FILE_MODE)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._file_locked = True
+                try:
+                    yield
+                finally:
+                    self._file_locked = False
+                    # Not left to the close: a process forked meanwhile would keep the lock.
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
-                self._depth -= 1
-                if self._depth == 0 and self._fd is not None and fcntl is not None:
-                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                os.close(fd)
 
 
 class Admission:
