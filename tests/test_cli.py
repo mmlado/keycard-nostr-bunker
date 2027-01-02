@@ -10,9 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 from terminals import Keyboard, Screen, headless
-from test_admission import (DAMAGED, FIRST, GOOD, LAST, RELAY, TWO, A, B, C, Call, held_elsewhere,
-                            new_secret_in, root_ignores_modes, secret_files, three_records,
-                            utf8_only)
+from test_admission import (DAMAGED, FIRST, GOOD, LAST, QUIET, RAISED, RELAY, TWO, UNREADABLE, A,
+                            B, C, Call, cannot_read, contents, held_elsewhere, lay_out,
+                            lock_is_free, new_secret_in, only_a_went, root_ignores_modes,
+                            secret_files, three_records, utf8_only)
 from test_config import NOT_TOML, writable, writable_file, writable_link
 from test_configure import answers
 from test_state import files, refusal, unreadable_state
@@ -1243,3 +1244,118 @@ def test_revoke_names_connection_secret_for_the_default_identity(tmp_path, caplo
     assert main(['clients', 'revoke', PUBKEY, *c]) == 0
     assert caplog.messages[-1] == (f'{tag}connection.secret is fixed in the config; change it '
                                    'there, or the revoked client can connect again')
+
+
+# a revoke that ends partway
+
+ROTATED = 'Secret rotated; the running bunker uses the new one at once.'
+IN_CONFIG = 'is in connection.authorized_clients; remove it there and restart the bunker'
+
+
+def revoking(tmp_path, extra=''):
+    """A state directory with a signer key: the directory, the key and the config option."""
+    state = tmp_path / 'state'
+    state.mkdir(mode=0o700)
+    key = SoftwareSigner.generate()
+    key.save(state / 'signer.key')
+    return state, key, config(state, '[relay]\nurls = ["wss://r"]\n' + extra)
+
+
+def url_of(key, state):
+    return f'bunker://{key.pubkey.hex()}?relay=wss://r&secret={new_secret_in(state / "secret")}'
+
+
+@pytest.mark.parametrize('kind', UNREADABLE)
+@pytest.mark.parametrize('extra,client_of,chosen,tag', [
+    ('', 'default', [], ''),
+    (AGENT, 'default', [], '[default] '),
+    (AGENT, 'default', ['--identity', 'default'], '[default] '),
+    (AGENT, 'agent', [], '[agent] '),
+    (AGENT, 'agent', ['--identity', 'agent'], '[agent] ')],
+    ids=['one identity', 'default of two', 'default of two, chosen', 'agent', 'agent, chosen'])
+def test_a_revoke_that_cannot_read_pending_raises_and_a_second_run_revokes(
+        tmp_path, emitted, kind, extra, client_of, chosen, tag):
+    state, key, c = revoking(tmp_path, extra)
+    homes = {'default': state}
+    if extra:
+        homes['agent'] = state / 'identities' / 'agent'
+        homes['agent'].mkdir(mode=0o700, parents=True)
+    for name, home in homes.items():
+        lay_out(home, 'clients' if name == client_of else 'neither')
+    home = homes[client_of]
+    before = contents(home)
+    take_away = cannot_read(home, 'pending', kind)
+    emitted()
+    with pytest.raises(RAISED[kind]):
+        main(['clients', 'revoke', A, *chosen, *c])
+    assert emitted() == QUIET
+    take_away()
+    assert contents(home) == before and lock_is_free(home)
+    assert main(['clients', 'revoke', A, *chosen, *c]) == 0
+    assert new_secret_in(home / 'secret') is not None
+    lines = [f'{tag}Revoked {A}', tag + ROTATED]
+    if client_of == 'default':
+        lines.append(url_of(key, home))
+    assert emitted() == ([], [], (''.join(line + '\n' for line in lines), ''))
+    only_a_went(home, before)
+
+
+def test_with_a_fixed_secret_the_run_that_takes_the_client_out_warns(tmp_path, emitted):
+    state, _, c = revoking(tmp_path, '[connection]\nsecret = "s3cret"\n')
+    before = lay_out(state, 'clients')
+    take_away = cannot_read(state, 'pending', 'a directory')
+    emitted()
+    with pytest.raises(IsADirectoryError):
+        main(['clients', 'revoke', A, *c])
+    assert emitted() == QUIET
+    take_away()
+    assert contents(state) == before and lock_is_free(state)
+    assert main(['clients', 'revoke', A, *c]) == 0
+    records, warnings, (out, _) = emitted()
+    assert out == f'Revoked {A}\n' and warnings == []
+    assert records == [('keycard_nostr_bunker', 'WARNING',
+                        'connection.secret is fixed in the config; change it there, or the '
+                        'revoked client can connect again')]
+    only_a_went(state, before)
+
+
+@pytest.mark.parametrize('name,line', [('clients', 'Revoked'),
+                                       ('pending', 'Dropped the pending request from')])
+def test_a_revoke_that_cannot_write_a_record_file_has_rotated_and_a_second_run_finishes(
+        tmp_path, emitted, name, line):
+    state, key, c = revoking(tmp_path)
+    before = lay_out(state, name)
+    (state / f'{name}.tmp').mkdir()
+    emitted()
+    with pytest.raises(IsADirectoryError):
+        main(['clients', 'revoke', A, *c])
+    assert emitted() == QUIET
+    (state / f'{name}.tmp').rmdir()
+    first = new_secret_in(state / 'secret')
+    assert first is not None
+    assert (state / name).read_bytes() == before[name] and lock_is_free(state)
+    assert main(['clients', 'revoke', A, *c]) == 0
+    assert new_secret_in(state / 'secret') not in (None, first)
+    assert emitted() == ([], [], (f'{line} {A}\n{ROTATED}\n{url_of(key, state)}\n', ''))
+    only_a_went(state, before)
+
+
+def test_a_revoke_of_a_client_from_the_config_alone_changes_nothing(tmp_path, emitted):
+    state, _, c = revoking(tmp_path, f'[connection]\nauthorized_clients = ["{A}"]\n')
+    before = lay_out(state, 'neither')
+    emitted()
+    assert main(['clients', 'revoke', A, *c]) == 1
+    assert emitted() == ([], [], (f'{A} {IN_CONFIG}\n', ''))
+    assert contents(state) == before
+
+
+def test_a_revoke_of_a_client_from_the_config_with_a_record_takes_the_record_out(tmp_path,
+                                                                                 emitted):
+    state, key, c = revoking(tmp_path, f'[connection]\nauthorized_clients = ["{A}"]\n')
+    before = lay_out(state, 'clients')
+    emitted()
+    assert main(['clients', 'revoke', A, *c]) == 1
+    assert new_secret_in(state / 'secret') is not None
+    out = f'Revoked {A}\n{A} {IN_CONFIG}\n{ROTATED}\n{url_of(key, state)}\n'
+    assert emitted() == ([], [], (out, ''))
+    only_a_went(state, before)
